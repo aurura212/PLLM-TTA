@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import Dict, List
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 from preference_attributes import PREFERENCE_ATTRIBUTES
 
@@ -55,7 +56,13 @@ class PreferenceCollector:
         max_retries: int = 3,
         collect_critiques: bool = False,
     ):
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        proxy = os.environ.get("TPOP2_HTTPS_PROXY", "").strip()
+        client_kwargs = {}
+        if proxy:
+            # trust_env is off so a compute node does not also use its own broken proxy.
+            client_kwargs["http_client"] = DefaultHttpxClient(proxy=proxy, trust_env=False)
+            print("[judge] preference API uses the login-node proxy", flush=True)
+        self.client = OpenAI(base_url=base_url, api_key=api_key, **client_kwargs)
         self.model = model
         self.referer = referer_url
         self.title = site_title
@@ -87,7 +94,7 @@ class PreferenceCollector:
                 comment = payload["comment"].strip()
                 return {"comment": comment, "status": "comment_only" if comment else "empty"}
             except Exception as error:
-                print(f"[WARNING] Optional feedback attempt {attempt + 1} failed ({type(error).__name__})")
+                print(f"[WARNING] Optional feedback attempt {attempt + 1} failed ({type(error).__name__})", flush=True)
                 if attempt + 1 < self.max_retries:
                     time.sleep(self.sleep_time)
         return {"comment": "", "status": "failed"}
@@ -129,9 +136,9 @@ class PreferenceCollector:
                 elif b_count == 1 and a_count == 0:
                     return 1  
                 elif a_count == 0 and b_count == 0:
-                    print(f"[WARNING] No judgment found in response: {content[:100]}...")
+                    print(f"[WARNING] No judgment found in response: {content[:100]}...", flush=True)
                 else:
-                    print(f"[WARNING] Ambiguous judgment (A:{a_count}, B:{b_count}): {content[:100]}...")
+                    print(f"[WARNING] Ambiguous judgment (A:{a_count}, B:{b_count}): {content[:100]}...", flush=True)
                     last_a = content.rfind("[[A]]")
                     last_b = content.rfind("[[B]]")
                     if last_a > last_b:
@@ -139,7 +146,7 @@ class PreferenceCollector:
                     else:
                         return 1
             except Exception as e:
-                print(f"[ERROR] LLM call failed: {e}")
+                print(f"[ERROR] LLM call failed: {e}", flush=True)
             time.sleep(self.sleep_time)
         return -1  
 

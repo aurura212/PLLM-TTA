@@ -272,6 +272,35 @@ class IncrementTests(unittest.TestCase):
             self.assertEqual(len(preferences.read_text(encoding="utf-8").splitlines()), 2)
             self.assertEqual(len(generator.calls), 3)
             self.assertEqual(CountedAdamW.steps, 2)
+            state = json.loads((Path(cfg.output_dir) / "resume_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["completed_queries"], [0, 1])
+            self.assertFalse((Path(cfg.output_dir) / "checkpoints" / "final_model.pt").exists())
+
+    def test_failed_generation_is_not_recorded_as_complete(self):
+        class Generator:
+            def __init__(self):
+                self.reward_model = torch.nn.Linear(1, 1)
+
+            def generate(self, **kwargs):
+                raise RuntimeError("candidate generation failed")
+
+            def get_embedding(self, texts):
+                return torch.tensor([[0.1] for _ in texts])
+
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = SimpleNamespace(output_dir=folder, feedback_mode="choice", critique_weight=0.0,
+                                  batch_size=2, lr=0.01, epochs_per_query=1, reward_model_device="cpu",
+                                  attribute="concise", reward_weight=1.0, max_new_tokens=8,
+                                  pre_screen_beam_width=4, nu_mab=1.0, lambda_mab=1.0)
+            imple_armo.save_resume_state(folder, {"completed_queries": [0], "phase": "train"})
+            result = imple_armo.train_reward(
+                Generator(), collector([], critiques=False), "concise", ["Q1"], cfg)
+            self.assertIsNone(result)
+            self.assertFalse((Path(folder) / "preferences" / "preferences.jsonl").exists())
+            self.assertFalse((Path(folder) / "checkpoints" / "final_model.pt").exists())
+            state = json.loads((Path(folder) / "resume_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["completed_queries"], [])
+            self.assertEqual(state["phase"], "train")
 
     def test_resume_repeats_only_the_unfinished_query(self):
         class Generator:

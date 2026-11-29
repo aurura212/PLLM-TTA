@@ -290,7 +290,7 @@ def generate_with_fixed_weight_batch(generator: MABRewardGenerator, queries: Lis
 # Baseline generation functions removed - not needed for ArmoRM evaluation
 
 def train_reward(generator: MABRewardGenerator, judge: PreferenceCollector,
-                 attribute: str, training_queries: List[str], cfg) -> str:
+                 attribute: str, training_queries: List[str], cfg):
 
     init_model_weights = copy.deepcopy(generator.reward_model.state_dict())
 
@@ -302,10 +302,15 @@ def train_reward(generator: MABRewardGenerator, judge: PreferenceCollector,
     pref_path = os.path.join(pref_dir, "preferences.jsonl")
     use_critiques = cfg.feedback_mode == "critique" and cfg.critique_weight > 0
     state = load_resume_state(cfg.output_dir)
-    completed = set(state["completed_queries"]) | saved_query_indexes(pref_path)
-    state["completed_queries"] = sorted(completed)
+    # A query is complete only after its preference line is durable. The state
+    # file can contain indexes whose generation or judging failed.
+    completed = saved_query_indexes(pref_path)
+    if state["completed_queries"] != sorted(completed):
+        state["completed_queries"] = sorted(completed)
+        save_resume_state(cfg.output_dir, state)
     final_ckpt = os.path.join(ckpt_dir, "final_model.pt")
-    if completed >= set(range(len(training_queries))) and os.path.isfile(final_ckpt):
+    all_queries = set(range(len(training_queries)))
+    if completed >= all_queries and os.path.isfile(final_ckpt):
         print(f"   Training already finished ({len(training_queries)} queries).")
         return final_ckpt
 
@@ -404,9 +409,10 @@ def train_reward(generator: MABRewardGenerator, judge: PreferenceCollector,
                 nu_mab=cfg.nu_mab,
                 lambda_mab=cfg.lambda_mab
             )
-        except Exception:
-            mark_query_done(cfg.output_dir, state, idx)
-            completed.add(idx)
+        except Exception as error:
+            print(f"[WARNING] Query {idx + 1}/{len(training_queries)} generation failed "
+                  f"({type(error).__name__}): {error}")
+            traceback.print_exc()
             continue
 
         # Decode & strip prompt echo
@@ -430,22 +436,24 @@ def train_reward(generator: MABRewardGenerator, judge: PreferenceCollector,
                 "response_1": response_1,
                 "response_2": response_2,
             })
-            if pref:
-                critique = pref.get("critique")
-                if use_critiques and critique and critique["comment"]:
-                    selected_answer = response_1 if pref["label"] == 0 else response_2
-                    add_assistant_revision(generator, critique, enhanced_prompt, selected_answer, cfg.max_new_tokens)
-                pref["query_index"] = idx
-                with open(pref_path, "a", encoding="utf-8") as pf:
-                    pf.write(json.dumps(pref, ensure_ascii=False) + "\n")
-                    pf.flush()
-                    os.fsync(pf.fileno())
-
-            # Clear preference collection variables
+            if not pref:
+                print(f"[WARNING] Query {idx + 1}/{len(training_queries)} returned no preference "
+                      "and will be retried.")
+                continue
+            critique = pref.get("critique")
+            if use_critiques and critique and critique["comment"]:
+                selected_answer = response_1 if pref["label"] == 0 else response_2
+                add_assistant_revision(generator, critique, enhanced_prompt, selected_answer, cfg.max_new_tokens)
+            pref["query_index"] = idx
+            with open(pref_path, "a", encoding="utf-8") as pf:
+                pf.write(json.dumps(pref, ensure_ascii=False) + "\n")
+                pf.flush()
+                os.fsync(pf.fileno())
             del pref
-        except Exception:
-            mark_query_done(cfg.output_dir, state, idx)
-            completed.add(idx)
+        except Exception as error:
+            print(f"[WARNING] Query {idx + 1}/{len(training_queries)} preference collection failed "
+                  f"({type(error).__name__}): {error}")
+            traceback.print_exc()
             continue
 
         mark_query_done(cfg.output_dir, state, idx)
@@ -454,20 +462,22 @@ def train_reward(generator: MABRewardGenerator, judge: PreferenceCollector,
         # Clear response variables after preference collection
         del response_1, response_2, enhanced_prompt
 
-        # This round's feedback was written after generation. Fit it before saving,
-        # so a completed run includes every successful round in the checkpoint.
-        if idx == len(training_queries) - 1:
-            collected = PreferenceDataset(pref_path, include_critiques=use_critiques)
+    # Fit the last written preference, then save. A partial or empty collection
+    # must not become the checkpoint that evaluation loads.
+    if completed >= all_queries:
+        collected = PreferenceDataset(pref_path, include_critiques=use_critiques)
+        if len(collected) == 0:
+            print("[WARNING] No preferences were collected. The reward checkpoint was not saved.")
+            return None
+        if len(collected) > fitted or not os.path.isfile(final_ckpt):
             if len(collected) > fitted:
                 fit_preferences(collected, f"Final fit on {len(collected)} preferences")
             torch.save(generator.reward_model.state_dict(), final_ckpt)
+        return final_ckpt
 
-    if not os.path.isfile(final_ckpt):
-        collected = PreferenceDataset(pref_path, include_critiques=use_critiques)
-        if len(collected) > 0:
-            fit_preferences(collected, f"Final fit on {len(collected)} preferences")
-        torch.save(generator.reward_model.state_dict(), final_ckpt)
-    return final_ckpt
+    print(f"[WARNING] Training incomplete: {len(completed)}/{len(training_queries)} "
+          "preferences saved. Evaluation was not started.")
+    return None
 
 # ArmoRM-Llama3-8B is about 14 GiB in bfloat16. Leave headroom for the allocator.
 ARMORM_LOAD_BYTES = 15 * 1024 ** 3
@@ -777,7 +787,13 @@ def run(cfg):
             normalize_sentence_embeddings=cfg.normalize_sentence_embeddings,
         )
 
-        if state["phase"] == "train":
+        pref_path = os.path.join(cfg.output_dir, "preferences", "preferences.jsonl")
+        checkpoint_path = os.path.join(cfg.output_dir, "checkpoints", "final_model.pt")
+        training_complete = (
+            saved_query_indexes(pref_path) >= set(range(len(training_queries)))
+            and os.path.isfile(checkpoint_path)
+        )
+        if state["phase"] == "train" or not training_complete:
             checkpoint_path = train_reward(
                 generator=generator,
                 judge=judge,
@@ -785,11 +801,13 @@ def run(cfg):
                 training_queries=training_queries,
                 cfg=cfg
             )
+            if not checkpoint_path:
+                print("Training did not collect a preference for every query. Evaluation was not started.")
+                return
             state = load_resume_state(cfg.output_dir)
             state["phase"] = "eval"
             save_resume_state(cfg.output_dir, state)
         else:
-            checkpoint_path = os.path.join(cfg.output_dir, "checkpoints", "final_model.pt")
             print("Phase 1 already finished. Skipping to evaluation.")
 
         # Phase 2: Evaluation

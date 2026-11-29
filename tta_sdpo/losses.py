@@ -80,6 +80,18 @@ def sequence_sum_logprob(logits: torch.Tensor, target_ids: torch.Tensor | list[i
     return chosen.sum()
 
 
+def sequence_mean_logprob(logits: torch.Tensor, target_ids: torch.Tensor | list[int]) -> torch.Tensor:
+    """Length-normalized mean log-probability of target token ids under [L, V] logits."""
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    targets = torch.as_tensor(target_ids, dtype=torch.long, device=log_probs.device)
+    if targets.shape[0] != log_probs.shape[0]:
+        raise ValueError(
+            f"Target length {targets.shape[0]} does not match logit length {log_probs.shape[0]}"
+        )
+    chosen = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    return chosen.mean()
+
+
 def dpo_loss(
     policy_win_lp: torch.Tensor,
     policy_lose_lp: torch.Tensor,
@@ -91,3 +103,61 @@ def dpo_loss(
     policy_margin = policy_win_lp - policy_lose_lp
     ref_margin = ref_win_lp.detach() - ref_lose_lp.detach()
     return -F.logsigmoid(float(beta) * (policy_margin - ref_margin))
+
+
+def normalized_dpo_loss(
+    policy_win_mlp: torch.Tensor,
+    policy_lose_mlp: torch.Tensor,
+    ref_win_mlp: torch.Tensor,
+    ref_lose_mlp: torch.Tensor,
+    beta: float = 2.0,
+) -> torch.Tensor:
+    """Length-normalized DPO loss over mean token log-probabilities.
+
+    Matches the gradient scale of token-mean Top-K JSD so DPO gradients do not
+    overwhelm self-distillation in hybrid training.
+    """
+    policy_margin = policy_win_mlp - policy_lose_mlp
+    ref_margin = ref_win_mlp.detach() - ref_lose_mlp.detach()
+    return -F.logsigmoid(float(beta) * (policy_margin - ref_margin))
+
+
+@torch.no_grad()
+def teacher_advantage_margin(
+    teacher_win_logits: torch.Tensor,
+    ref_win_logits: torch.Tensor,
+    win_ids: torch.Tensor | list[int],
+    teacher_lose_logits: torch.Tensor,
+    ref_lose_logits: torch.Tensor,
+    lose_ids: torch.Tensor | list[int],
+) -> float:
+    """Compute mean-advantage margin A(y_win) - A(y_lose) under frozen self-teacher."""
+    adv_win = sequence_mean_logprob(teacher_win_logits, win_ids) - sequence_mean_logprob(
+        ref_win_logits, win_ids
+    )
+    adv_lose = sequence_mean_logprob(teacher_lose_logits, lose_ids) - sequence_mean_logprob(
+        ref_lose_logits, lose_ids
+    )
+    return float((adv_win - adv_lose).item())
+
+
+def m5_consistency_gate(
+    adv_margin: float,
+    threshold: float = 0.02,
+    mode: str = "hard",
+    temperature: float = 0.05,
+) -> float:
+    """M5 direction-consistency gate between A/B label and self-teacher rubric P_u.
+
+    mode="none": always 1.0
+    mode="hard": 0.0 if adv_margin < -threshold else 1.0
+    mode="soft": sigmoid((adv_margin + threshold) / temperature)
+    """
+    if mode == "none":
+        return 1.0
+    if mode == "hard":
+        return 0.0 if adv_margin < -float(threshold) else 1.0
+    if mode == "soft":
+        scaled = (float(adv_margin) + float(threshold)) / max(float(temperature), 1e-6)
+        return float(torch.sigmoid(torch.tensor(scaled, dtype=torch.float32)).item())
+    raise ValueError(f"Unknown M5 gate mode: {mode!r}")

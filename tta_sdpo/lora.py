@@ -40,6 +40,8 @@ class LoRALinear(nn.Module):
         self.alpha = float(alpha)
         self.scaling = self.alpha / self.r
         self.enabled = True
+        self.merged = False
+        self._orig_weight: torch.Tensor | None = None
         self.dropout = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
 
         for param in self.base_layer.parameters():
@@ -54,9 +56,33 @@ class LoRALinear(nn.Module):
         )
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
+    @torch.no_grad()
+    def merge(self) -> None:
+        if self.merged:
+            return
+        delta = (self.lora_B.float() @ self.lora_A.float()) * self.scaling
+        self._orig_weight = self.base_layer.weight.data.detach().cpu().clone()
+        merged = (
+            self.base_layer.weight.data.float() + delta.to(device=self.base_layer.weight.device)
+        ).to(dtype=self.base_layer.weight.dtype)
+        self.base_layer.weight.data.copy_(merged)
+        self.merged = True
+
+    @torch.no_grad()
+    def unmerge(self) -> None:
+        if not self.merged:
+            return
+        if self._orig_weight is None:
+            raise RuntimeError("Missing cached original weight for LoRALinear.unmerge()")
+        self.base_layer.weight.data.copy_(
+            self._orig_weight.to(device=self.base_layer.weight.device, dtype=self.base_layer.weight.dtype)
+        )
+        self._orig_weight = None
+        self.merged = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base_layer(x)
-        if not self.enabled:
+        if not self.enabled or self.merged:
             return base_out
         dropped = self.dropout(x)
         delta = F.linear(F.linear(dropped.to(self.lora_A.dtype), self.lora_A), self.lora_B)
@@ -121,6 +147,8 @@ def count_parameters(model: nn.Module) -> dict[str, int]:
 def disable_lora(model: nn.Module):
     """Temporarily evaluate the frozen base model with all LoRA adapters bypassed."""
     modules = [module for _, module in iter_lora_modules(model)]
+    if any(module.merged for module in modules):
+        raise RuntimeError("Cannot disable_lora while LoRA weights are merged; call unmerge_lora first")
     previous = [module.enabled for module in modules]
     for module in modules:
         module.enabled = False
@@ -129,6 +157,24 @@ def disable_lora(model: nn.Module):
     finally:
         for module, state in zip(modules, previous):
             module.enabled = state
+
+
+def merge_lora(model: nn.Module) -> int:
+    """Fold LoRA deltas into base linear weights for zero-overhead inference."""
+    count = 0
+    for _, module in iter_lora_modules(model):
+        module.merge()
+        count += 1
+    return count
+
+
+def unmerge_lora(model: nn.Module) -> int:
+    """Restore base linear weights from merged LoRA adapters."""
+    count = 0
+    for _, module in iter_lora_modules(model):
+        module.unmerge()
+        count += 1
+    return count
 
 
 def lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:

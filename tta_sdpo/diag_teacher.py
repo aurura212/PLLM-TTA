@@ -102,12 +102,15 @@ def teacher_user(query, guideline=None, comment=None, mode="guideline_induced"):
     return f"{query}\n\n[User Preference Guidelines]\n{guideline}"
 
 
-def align_response(tokenizer, user_text, response):
+def align_response(tokenizer, user_text, response, include_eos=False):
     """Return prompt ids, the scored response ids, and the causal-LM logit span.
 
     The chat template closes the assistant turn with <|im_end|> and a newline.
-    Those two tokens are not part of the answer, so they are dropped. Token k of
-    the answer sits at full_ids[start + k] and is predicted by logits[start + k - 1].
+    When include_eos=False (Phase 0/1A default), both tokens are dropped.
+    When include_eos=True (Phase 1B), <|im_end|> is retained so length/concise
+    preferences receive direct EOS supervision while the trailing newline is
+    still dropped. Token k sits at full_ids[start + k] and is predicted by
+    logits[start + k - 1].
     """
     base = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -135,7 +138,7 @@ def align_response(tokenizer, user_text, response):
                 f"expected assistant ending <|im_end|> + newline, got {end_token!r} and {newline!r}"
             )
     start = len(prompt_ids)
-    response_ids = full_ids[start:-2]
+    response_ids = full_ids[start:-1] if include_eos else full_ids[start:-2]
     if not response_ids:
         raise AssertionError("response tokenization is empty")
     return {

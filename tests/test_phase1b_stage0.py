@@ -313,6 +313,77 @@ class Phase1BStage0Tests(unittest.TestCase):
             self.assertTrue(math.isfinite(s2["final_loss"]))
             self.assertIsNotNone(s2["mean_m5_weight"])
 
+    def test_stage1b3_ablation_modes_teacher_only_turn_critique_and_stale_replay(self):
+        records = load_stream_with_comments(PREFERENCES, attribute="creative")[:4]
+        tok = MockTokenizer()
+        model = TinyCausalLM()
+        inject_lora(model, r=2, alpha=4.0, dropout=0.0, target_modules=("q_proj", "o_proj"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_tea = train_stage1b0_run(
+                model,
+                tok,
+                records,
+                Path(tmpdir) / "teacher_only",
+                run_name="teacher_only",
+                method="nlf_only",
+                rollout_mode="teacher_only",
+                rubric_source="induced",
+                lr=1e-3,
+                steps_per_round=1,
+                replay_k=2,
+                warmup_steps=1,
+                topk=16,
+                save_rounds=(4,),
+            )
+            self.assertTrue(math.isfinite(s_tea["final_loss"]))
+            self.assertEqual(s_tea["rollout_mode"], "teacher_only")
+
+            s_turn = train_stage1b0_run(
+                model,
+                tok,
+                records,
+                Path(tmpdir) / "turn_critique",
+                run_name="turn_critique",
+                method="nlf_only",
+                rollout_mode="mixed_support",
+                rubric_source="turn_critique",
+                lr=1e-3,
+                steps_per_round=1,
+                replay_k=2,
+                warmup_steps=1,
+                topk=16,
+                save_rounds=(4,),
+            )
+            self.assertTrue(math.isfinite(s_turn["final_loss"]))
+            self.assertEqual(s_turn["rubric_source"], "turn_critique")
+
+            snapshots = {
+                2: "- Use playful framing.",
+                4: "- Include concrete twists.\n- Avoid generic lists.",
+            }
+            s_stale = train_stage1b0_run(
+                model,
+                tok,
+                records,
+                Path(tmpdir) / "stale_replay",
+                run_name="stale_replay",
+                method="nlf_only",
+                rollout_mode="mixed_support",
+                rubric_source="auto_m3",
+                replay_rubric_mode="stale",
+                lr=1e-3,
+                steps_per_round=1,
+                replay_k=2,
+                warmup_steps=1,
+                topk=16,
+                save_rounds=(4,),
+                precomputed_m3_snapshots=snapshots,
+            )
+            self.assertTrue(math.isfinite(s_stale["final_loss"]))
+            self.assertEqual(s_stale["replay_rubric_mode"], "stale")
+            self.assertEqual(s_stale["final_rubric"], snapshots[4])
+
 
 if __name__ == "__main__":
     unittest.main()

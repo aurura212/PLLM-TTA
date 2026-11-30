@@ -225,12 +225,19 @@ def _align_pair_dynamic(
     response: str,
     guideline: str,
     *,
+    teacher_mode: str = "guideline_induced",
+    comment: str = "",
     include_eos: bool = True,
 ) -> tuple[dict, dict | None]:
     stu = align_response(tokenizer, query, response, include_eos=include_eos)
-    if not guideline:
-        return stu, None
-    t_user = teacher_user(query, guideline=guideline, mode="guideline_induced")
+    if teacher_mode == "turn_critique":
+        if not comment:
+            return stu, None
+        t_user = teacher_user(query, comment=comment, mode="turn_critique")
+    else:
+        if not guideline:
+            return stu, None
+        t_user = teacher_user(query, guideline=guideline, mode="guideline_induced")
     tea = align_response(tokenizer, t_user, response, include_eos=include_eos)
     if tea["response_ids"] != stu["response_ids"]:
         raise AssertionError("Student/teacher response tokenization mismatch")
@@ -245,6 +252,7 @@ def compute_stage1b_sample_losses(
     guideline: str,
     method: str,
     device: torch.device,
+    teacher_mode: str = "guideline_induced",
     topk: int = 100,
     dpo_mode: str = "normalized",
     beta_dpo: float = 0.1,
@@ -257,7 +265,9 @@ def compute_stage1b_sample_losses(
     include_eos: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute Phase 1B per-sample loss with dynamic rubric P_u^(t), norm-DPO, and M5 gating."""
-    use_sdpo = method in ("nlf_only", "sdpo_hybrid") and bool(guideline)
+    comment = str(sample.get("comment") or "").strip()
+    has_teacher = bool(comment) if teacher_mode == "turn_critique" else bool(guideline)
+    use_sdpo = method in ("nlf_only", "sdpo_hybrid") and has_teacher
     use_dpo = method in ("online_dpo", "sdpo_hybrid")
 
     if method == "nlf_only":
@@ -276,7 +286,13 @@ def compute_stage1b_sample_losses(
 
     for role, text in roles:
         stu_aligned, tea_aligned = _align_pair_dynamic(
-            tokenizer, sample["query"], text, guideline if use_sdpo else "", include_eos=include_eos
+            tokenizer,
+            sample["query"],
+            text,
+            guideline if use_sdpo else "",
+            teacher_mode=teacher_mode,
+            comment=comment if use_sdpo else "",
+            include_eos=include_eos,
         )
         with disable_lora(model), torch.no_grad():
             ref_logits = _response_logits(model, stu_aligned, device)
@@ -438,6 +454,7 @@ def train_stage1b0_run(
     method: str,
     rollout_mode: str = "offline",
     rubric_source: str = "induced",
+    replay_rubric_mode: str = "latest",
     lr: float = 3e-5,
     lr_schedule: str = "cosine",
     min_lr_ratio: float = 0.2,
@@ -482,8 +499,23 @@ def train_stage1b0_run(
         ),
     )
 
-    memory = RubricMemory(update_rounds=DEFAULT_M3_UPDATE_ROUNDS) if rubric_source == "auto_m3" else None
-    current_guideline = "" if rubric_source == "auto_m3" else GUIDELINE_INDUCED
+    if replay_rubric_mode not in ("latest", "stale"):
+        raise ValueError(f"Unknown replay_rubric_mode: {replay_rubric_mode!r}")
+
+    if rubric_source == "auto_m3":
+        memory = RubricMemory(update_rounds=DEFAULT_M3_UPDATE_ROUNDS)
+        current_guideline = ""
+        teacher_mode = "guideline_induced"
+    elif rubric_source == "turn_critique":
+        memory = None
+        current_guideline = ""
+        teacher_mode = "turn_critique"
+    elif rubric_source == "induced":
+        memory = None
+        current_guideline = GUIDELINE_INDUCED
+        teacher_mode = "guideline_induced"
+    else:
+        raise ValueError(f"Unknown rubric_source: {rubric_source!r}")
 
     save_set = set(save_rounds)
     saved_checkpoints: dict[int, str] = {}
@@ -506,6 +538,8 @@ def train_stage1b0_run(
                 if upd is not None and upd["accepted"]:
                     current_guideline = upd["rubric"]
 
+        has_teacher_signal = bool(rec["comment"]) if teacher_mode == "turn_critique" else bool(current_guideline)
+
         # Build trajectories according to rollout_mode.
         if rollout_mode == "offline":
             distill_responses = [rec["r1"], rec["r2"]]
@@ -521,6 +555,27 @@ def train_stage1b0_run(
                 use_base=False,
             )
             distill_responses = [t if t else rec["r1"] for t in distill_responses]
+        elif rollout_mode == "teacher_only":
+            if has_teacher_signal:
+                t_prompt = teacher_user(
+                    rec["query"],
+                    guideline=current_guideline,
+                    comment=rec["comment"],
+                    mode=teacher_mode,
+                )
+                sampled = sample_rollouts(
+                    model,
+                    tokenizer,
+                    t_prompt,
+                    num_return_sequences=2,
+                    temperature=rollout_temperature,
+                    top_p=rollout_top_p,
+                    max_new_tokens=max_new_tokens,
+                    use_base=True,
+                )
+                distill_responses = [t if t else fallback for t, fallback in zip(sampled, (rec["r1"], rec["r2"]))]
+            else:
+                distill_responses = [rec["r1"], rec["r2"]]
         elif rollout_mode == "mixed_support":
             stu_resp = sample_rollouts(
                 model,
@@ -534,8 +589,13 @@ def train_stage1b0_run(
             )[0]
             if not stu_resp:
                 stu_resp = rec["r1"]
-            if current_guideline:
-                t_prompt = teacher_user(rec["query"], guideline=current_guideline, mode="guideline_induced")
+            if has_teacher_signal:
+                t_prompt = teacher_user(
+                    rec["query"],
+                    guideline=current_guideline,
+                    comment=rec["comment"],
+                    mode=teacher_mode,
+                )
                 tea_resp = sample_rollouts(
                     model,
                     tokenizer,
@@ -560,10 +620,17 @@ def train_stage1b0_run(
             "distill_responses": distill_responses,
             "win_text": win_text,
             "lose_text": lose_text,
+            "comment": rec["comment"],
+            "rubric_at_creation": current_guideline,
         }
         if rollout_mode != "offline":
             rollout_records.append(
-                {"round": round_idx, "id": rec["id"], "guideline_active": bool(current_guideline), "responses": distill_responses}
+                {
+                    "round": round_idx,
+                    "id": rec["id"],
+                    "guideline_active": has_teacher_signal,
+                    "responses": distill_responses,
+                }
             )
 
         round_metrics = {
@@ -577,10 +644,10 @@ def train_stage1b0_run(
             "adv_margin": 0.0,
             "m5_weight": 0.0,
             "lr": float(optimizer.param_groups[0]["lr"]),
-            "guideline_active": bool(current_guideline),
+            "guideline_active": has_teacher_signal,
         }
 
-        can_train = (method != "nlf_only") or bool(current_guideline)
+        can_train = (method != "nlf_only") or has_teacher_signal
         if can_train:
             for _ in range(steps_per_round):
                 history = (
@@ -600,13 +667,19 @@ def train_stage1b0_run(
                     "m5_weight": 0.0,
                 }
                 for item in batch:
+                    item_guideline = (
+                        item.get("rubric_at_creation", "")
+                        if replay_rubric_mode == "stale"
+                        else current_guideline
+                    )
                     sample_loss, stats = compute_stage1b_sample_losses(
                         model,
                         tokenizer,
                         item,
-                        guideline=current_guideline,
+                        guideline=item_guideline,
                         method=method,
                         device=device,
+                        teacher_mode=teacher_mode,
                         topk=topk,
                         dpo_mode=dpo_mode,
                         beta_dpo=beta_dpo,
@@ -665,6 +738,8 @@ def train_stage1b0_run(
         with (output_dir / "rollouts.jsonl").open("w", encoding="utf-8") as handle:
             for row in rollout_records:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    if memory is not None and memory.history:
+        memory.save_history(output_dir / "rubric_history.jsonl")
 
     m5_weights = [r["m5_weight"] for r in round_logs if r["guideline_active"]]
     summary = {
@@ -672,6 +747,7 @@ def train_stage1b0_run(
         "method": method,
         "rollout_mode": rollout_mode,
         "rubric_source": rubric_source,
+        "replay_rubric_mode": replay_rubric_mode,
         "lr": lr,
         "lr_schedule": lr_schedule,
         "min_lr_ratio": min_lr_ratio,

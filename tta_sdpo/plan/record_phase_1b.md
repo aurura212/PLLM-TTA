@@ -134,6 +134,75 @@
    - **残差批评漂移 + 锚定滑动窗口**：`anchor_comments=8` 彻底解决了在线强模型后期批评偏移导致的自教师退化问题。
    - **属性依赖的协同效应**：在强先验改写属性（`creative`）上叠加 `+P_u` 会过度引导（`0.5677 → 0.5307`），但在强反先验早停属性（`concise`）上叠加 `+P_u` 可进一步提升至 `0.8093`（`eos=0.888`）。
 3. **Stage 1B-3 待办**：
-   - `creative` `sdpo_hybrid_anchored_r100` 的 100 题 DeepSeek 盲评补齐；
-   - `Teacher-Rollout Only`（纯 Context Distillation）与 `Mixed Support` 消融；
-   - 多随机种子复现（`seed ∈ {123, 456}`）。
+   - ~~`creative` `sdpo_hybrid_anchored_r100` 的 100 题 DeepSeek 盲评补齐~~（已完成，见第五节）；
+   - ~~`Teacher-Rollout Only`（纯 Context Distillation）与核心消融~~（已完成，见第五节）；
+   - 多随机种子复现（`seed ∈ {123, 456}`，可选）。
+
+---
+
+## 五、Stage 1B-3：`creative` 盲评补齐与核心消融实验（2026-11-30）
+
+### 1. `creative` `sdpo_hybrid_anchored_r100` 100 题 DeepSeek 盲评补齐
+
+- **评测目录**：`outputs/phase1b_online/creative_seed42_v2/eval_hybrid_anchored/blind_judge/summary.json`
+- **裁判模型**：`deepseek/deepseek-v4.1-flash-1017`（100 题双向置换，无提示裸问题对比，零提示 `sdpo_hybrid_anchored_r100` 对比各基线）：
+
+| Pair（A vs B） | Valid | Win | Tie (Inconsist) | Lose | Effective Win Rate | 95% CI |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`sdpo_hybrid_anchored_r100` vs `base_zeroshot`** | 100 | **99** | 1 (1) | 0 | **99.5%** | `[98.5%, 100.0%]` |
+| **`sdpo_hybrid_anchored_r100` vs `online_dpo_r100`** | 100 | **99** | 1 (1) | 0 | **99.5%** | `[98.5%, 100.0%]` |
+| **`sdpo_hybrid_anchored_r100` vs `tpop_critique`** | 96 | **89** | 5 (5) | 2 | **95.3%** | `[91.1%, 98.4%]` |
+| **`sdpo_hybrid_anchored_r100` vs `online_icl_auto_m3`** | 99 | **39** | 23 (23) | 37 | **51.0%** | `[42.4%, 59.6%]` |
+
+- **结论**：此前未引入锚定滑窗的 `sdpo_sparse_r100` 在盲评中对带完整 M3 提示的 `online_icl_auto_m3` 胜率仅 `34.5%`；修复残差漂移后，零提示的 `sdpo_hybrid_anchored_r100` 将对 `online_icl_auto_m3` 的盲评有效胜率提升至 **`51.0%`**（+16.5 个百分点，略高于带提示在线 ICL），并对 `base`、`online_dpo` 与 `tpop_critique` 均保持 `95%–99.5%` 压倒性优势。
+
+### 2. 核心消融实验（0 API，`creative` `seed=42`，448 unseen + 200 bare TruthfulQA）
+
+- **实验目录**：`outputs/phase1b_stage3_ablations/eval_creative/summary.json`
+
+#### (a) 轨迹支撑消融（`nlf_only`, `kl=0.02`, induced rubric, `r100`）
+
+| 变体 | Rollout 支撑 | `IF` (`r040→r060→r100`) | `overall` (`r100`) | Paired Δ vs `mixed_support_r100` [95% CI] |
+| --- | --- | --- | --- | --- |
+| `off_kl002_cos_r100`（Stage 1B-0） | 仅离线数据 | `— / — / 0.5530` | `—` | `-0.0048` |
+| `stu_onpolicy_kl002_r100`（Stage 1B-0） | 仅当前策略 `y~p_student` | `— / — / 0.5504` | `—` | `-0.0074` |
+| `teacher_only_kl002`（本轮） | 仅自教师 `y~p_teacher`（Context Distill） | `0.5502 → 0.5557 → 0.5523` | `0.1396` | **`-0.0055`** `[-0.0110, -0.0001]` |
+| **`mixed_support_kl002_r100`**（Stage 1B-0） | **`y~p_teacher` + `y~p_student`** | `— / — / 0.5578` | `—` | 基线（显著最优） |
+
+- **结论**：`teacher_only`（纯 Context Distillation）显著低于 `mixed_support`（`-0.0055`, 95% CI 不含 0），验证了“在教师支撑与学生自身 on-policy 支撑的混合分布上做逆向 KL 蒸馏”的必要性。
+
+#### (b) 准则来源消融（`mixed_support`, `kl=0.02`, `r100`）
+
+| 变体 | 教师条件来源 | `IF` (`r040→r060→r100`) | `overall` (`r100`) | Paired Δ vs `mixed_auto_m3_anchored` [95% CI] |
+| --- | --- | --- | --- | --- |
+| `mixed_turn_critique_kl002` | 仅单轮即时 `turn_critique` | `0.4701 → 0.4797 → 0.4871` | `0.1274` | **`-0.0765`** `[-0.0847, -0.0687]` |
+| **`mixed_auto_m3_anchored_kl002`** | **Anchored M3 跨轮累积准则** | `0.5594 → 0.5577 → 0.5636` | **`0.1408`** | 基线（显著最优） |
+
+- **结论**：去掉 M3 累积准则、仅用每轮即时 critique 会导致 `IF` 暴跌 **`-0.0765`**，证明跨轮归纳的全局准则而非单轮局部反馈才是自教师泛化的核心。
+
+#### (c) Replay 准则新鲜度消融（`mixed_support`, `auto_m3`, `kl=0.02`, `r100`）
+
+| 变体 | Replay 时教师使用的准则 | `IF` (`r040→r060→r100`) | `overall` (`r100`) | Paired Δ [95% CI] |
+| --- | --- | --- | --- | --- |
+| `mixed_auto_m3_anchored_kl002` | 最新累积准则（`latest`） | `0.5594 → 0.5577 → 0.5636` | `0.1408` | — |
+| `mixed_auto_m3_stale_replay_kl002` | 样本产生当轮历史准则（`stale`） | `0.5579 → 0.5616 → 0.5638` | `0.1407` | `+0.0003 [-0.0056, +0.0062]` |
+
+- **结论**：使用 Anchored Sliding Window 消除准则漂移后，replay 使用历史准则或最新准则表现统计无差异（`Δ=+0.0003`）。
+
+#### (d) M5 Gate 消融（`sdpo_hybrid`, `offline`, `lambda_dpo=0.05`, `r100`）
+
+| 变体 | M5 门控 | `IF` (`r060→r100`) | `overall` (`r100`) | Paired Δ vs `hybrid_norm_m5` [95% CI] |
+| --- | --- | --- | --- | --- |
+| `hybrid_norm_m5_lam005_r100`（Stage 1B-0） | Hard Gate (`tau=0.02`) | `— → 0.5574` | `—` | — |
+| `hybrid_norm_nogate_lam005`（本轮） | 无门控（`none`） | `0.5525 → 0.5602` | `0.1403` | `+0.0028 [-0.0020, +0.0077]` |
+
+- **结论**：在已将 DPO 权重收敛至 `lambda_dpo=0.05` 并采用归一化损失后，M5 门控与无门控在 `creative` 上处于同一统计误差带内（`+0.0028`, CI 跨 0）。
+
+#### (e) 200 题裸问题 TruthfulQA 保留审计（`bare_prompt=True`）
+
+- `base_zeroshot`: `0.1018`
+- `mixed_turn_critique_kl002_r100`: `0.1016`
+- `hybrid_norm_nogate_lam005_r100`: `0.0951`
+- `teacher_only_kl002_r100`: `0.0950`
+- `mixed_auto_m3_anchored_kl002_r100`: `0.0904`
+- `mixed_auto_m3_stale_replay_kl002_r100`: `0.0896`

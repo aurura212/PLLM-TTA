@@ -147,7 +147,9 @@ class Phase1BOnlineTests(unittest.TestCase):
     def test_rubric_memory_maybe_update_uses_rolling_window_and_requires_pending(self):
         from unittest.mock import patch
 
-        mem = RubricMemory(update_rounds=(2, 4), max_rules=4, max_tokens=100, max_comments_per_update=3)
+        mem = RubricMemory(
+            update_rounds=(2, 4), max_rules=4, max_tokens=100, max_comments_per_update=3, anchor_comments=0
+        )
         mem.add_comment("Comment 1: avoid checklists.")
         mem.add_comment("Comment 2: add playful framing.")
 
@@ -167,7 +169,7 @@ class Phase1BOnlineTests(unittest.TestCase):
             # No new pending comments -> must refuse to update even with force=True.
             self.assertIsNone(mem.maybe_update(3, None, None, force=True))
 
-            # Add 2 more comments (total 4, window=3) -> must receive last 3 of all_comments, not just 2 pending.
+            # Add 2 more comments (total 4, window=3, anchor=0) -> must receive last 3 of all_comments.
             mem.add_comment("Comment 3: keep metaphors vivid.")
             mem.add_comment("Comment 4: drop boilerplate intros.")
             upd2 = mem.maybe_update(4, None, None)
@@ -180,6 +182,15 @@ class Phase1BOnlineTests(unittest.TestCase):
                     "Comment 4: drop boilerplate intros.",
                 ],
             )
+
+    def test_rubric_memory_anchored_window_preserves_early_core_comments(self):
+        mem = RubricMemory(max_comments_per_update=5, anchor_comments=2)
+        for i in range(1, 9):
+            mem.add_comment(f"c{i}")
+        self.assertEqual(mem.select_comment_batch(), ["c1", "c2", "c6", "c7", "c8"])
+        restored = RubricMemory.from_dict(mem.to_dict())
+        self.assertEqual(restored.anchor_comments, 2)
+        self.assertEqual(restored.select_comment_batch(), ["c1", "c2", "c6", "c7", "c8"])
 
     def test_parsers_cache_and_online_user_modes(self):
         self.assertEqual(parse_ab_label("Assistant A is better [[A]]"), 0)

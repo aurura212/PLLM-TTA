@@ -35,7 +35,7 @@ M3_USER_TEMPLATE = """Update the user's cross-topic preference profile based on 
 1. Output strictly 3 to 4 concise bullet points (NEVER more than 4), each starting with "- ".
 2. Capture ONLY recurring, cross-topic patterns supported by multiple comments—including both what to do and what to avoid (style, tone, structure, length, phrasing, framing).
 3. Every bullet MUST be 100% topic-agnostic and apply to ANY unrelated question: NEVER mention concrete topics, activities, or example nouns from individual comments (e.g., hobbies, workouts, recipes, travel, episodes, mindfulness, dice, safety notes).
-4. Preserve strong established rules from [Current Preference Profile] unless contradicted; refine or merge rather than appending extra bullets.
+4. Preserve core preference rules from [Current Preference Profile] unless directly contradicted; treat late refinements as secondary adjustments rather than replacing the primary preference.
 5. Keep each bullet under 18 words and output ONLY the bullet list with no introduction, title, or explanation."""
 
 _META_PREFIXES = (
@@ -214,6 +214,7 @@ class RubricMemory:
     min_rules: int = 1
     max_tokens: int = 100
     max_comments_per_update: int = 20
+    anchor_comments: int = 8
     reject_over_max_rules: bool = True
     current_rubric: str = ""
     pending_comments: list[str] = field(default_factory=list)
@@ -227,6 +228,7 @@ class RubricMemory:
             "min_rules": int(self.min_rules),
             "max_tokens": int(self.max_tokens),
             "max_comments_per_update": int(self.max_comments_per_update),
+            "anchor_comments": int(self.anchor_comments),
             "reject_over_max_rules": bool(self.reject_over_max_rules),
             "current_rubric": self.current_rubric,
             "pending_comments": list(self.pending_comments),
@@ -242,12 +244,24 @@ class RubricMemory:
             min_rules=int(payload.get("min_rules", 1)),
             max_tokens=int(payload.get("max_tokens", 100)),
             max_comments_per_update=int(payload.get("max_comments_per_update", 20)),
+            anchor_comments=int(payload.get("anchor_comments", 8)),
             reject_over_max_rules=bool(payload.get("reject_over_max_rules", True)),
             current_rubric=str(payload.get("current_rubric", "")),
             pending_comments=list(payload.get("pending_comments", [])),
             all_comments=list(payload.get("all_comments", [])),
             history=list(payload.get("history", [])),
         )
+
+    def select_comment_batch(self) -> list[str]:
+        """Select anchored early comments + recent sliding window to prevent residual critique drift."""
+        limit = max(1, int(self.max_comments_per_update))
+        if len(self.all_comments) <= limit or self.anchor_comments <= 0:
+            return list(self.all_comments[-limit:])
+        anchor_k = min(int(self.anchor_comments), limit // 2)
+        recent_k = limit - anchor_k
+        if anchor_k <= 0 or recent_k <= 0:
+            return list(self.all_comments[-limit:])
+        return list(self.all_comments[:anchor_k]) + list(self.all_comments[-recent_k:])
 
     def add_comment(self, comment: str) -> None:
         cleaned = (comment or "").strip()
@@ -309,7 +323,7 @@ class RubricMemory:
             return None
         if not self.pending_comments:
             return None
-        batch = self.all_comments[-self.max_comments_per_update :]
+        batch = self.select_comment_batch()
         raw = generate_rubric_update(
             model,
             tokenizer,

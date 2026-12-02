@@ -311,6 +311,9 @@ def run_online_training(
     rollout_mode: str = "mixed_support",
     critique_every: int = 4,
     m3_update_rounds: tuple[int, ...] | None = None,
+    m3_update_comment_counts: tuple[int, ...] | None = None,
+    m3_anchor_comments: int = 8,
+    m3_factuality_guardrail: bool = False,
     m3_max_rules: int = 4,
     m3_max_tokens: int = 100,
     lr: float = 3e-5,
@@ -375,7 +378,14 @@ def run_online_training(
         m3_rounds = tuple(int(x) for x in m3_update_rounds)
 
     uses_m3 = method in ("nlf_only", "sdpo_hybrid", "sdpo_sparse_nlf")
-    memory = RubricMemory(update_rounds=m3_rounds, max_rules=m3_max_rules, max_tokens=m3_max_tokens)
+    memory = RubricMemory(
+        update_rounds=m3_rounds,
+        update_comment_counts=m3_update_comment_counts,
+        max_rules=m3_max_rules,
+        max_tokens=m3_max_tokens,
+        anchor_comments=m3_anchor_comments,
+        factuality_guardrail=m3_factuality_guardrail,
+    )
 
     rng = random.Random(seed)
     torch.manual_seed(seed)
@@ -672,6 +682,9 @@ def run_online_training(
         "n_rounds": len(active_queries),
         "critique_every": critique_every if method == "sdpo_sparse_nlf" else (1 if uses_m3 else 0),
         "m3_update_rounds": list(m3_rounds) if uses_m3 else [],
+        "m3_update_comment_counts": list(m3_update_comment_counts) if (uses_m3 and m3_update_comment_counts is not None) else None,
+        "m3_anchor_comments": int(m3_anchor_comments) if uses_m3 else 0,
+        "m3_factuality_guardrail": bool(m3_factuality_guardrail) if uses_m3 else False,
         "m3_updates_attempted": len(memory.history),
         "m3_updates_accepted": sum(1 for h in memory.history if h["accepted"]),
         "final_rubric": memory.current_rubric,
@@ -720,6 +733,9 @@ def parse_args(argv=None):
     parser.add_argument("--api_sleep_time", type=float, default=0.25)
     parser.add_argument("--critique_every", type=int, default=4)
     parser.add_argument("--m3_update_rounds", default="")
+    parser.add_argument("--m3_update_comment_counts", default="")
+    parser.add_argument("--m3_anchor_comments", type=int, default=8)
+    parser.add_argument("--m3_factuality_guardrail", action="store_true")
     parser.add_argument("--m3_max_rules", type=int, default=4)
     parser.add_argument("--m3_max_tokens", type=int, default=100)
     parser.add_argument("--lora_r", type=int, default=8)
@@ -774,6 +790,11 @@ def main(argv=None):
     inject_lora(model, r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout)
 
     m3_rounds = parse_save_rounds(args.m3_update_rounds) if args.m3_update_rounds.strip() else None
+    m3_comment_counts = (
+        parse_save_rounds(args.m3_update_comment_counts)
+        if args.m3_update_comment_counts.strip()
+        else None
+    )
     summary = run_online_training(
         model,
         tokenizer,
@@ -785,6 +806,9 @@ def main(argv=None):
         rollout_mode=args.rollout_mode,
         critique_every=args.critique_every,
         m3_update_rounds=m3_rounds,
+        m3_update_comment_counts=m3_comment_counts,
+        m3_anchor_comments=args.m3_anchor_comments,
+        m3_factuality_guardrail=args.m3_factuality_guardrail,
         m3_max_rules=args.m3_max_rules,
         m3_max_tokens=args.m3_max_tokens,
         lr=args.lr,

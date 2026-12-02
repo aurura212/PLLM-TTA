@@ -42,6 +42,8 @@ class LoRALinear(nn.Module):
         self.enabled = True
         self.merged = False
         self._orig_weight: torch.Tensor | None = None
+        self._orig_bias: torch.Tensor | None = None
+        self._merge_mode: str = "fp32"
         self.dropout = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
 
         for param in self.base_layer.parameters():
@@ -57,8 +59,17 @@ class LoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     @torch.no_grad()
-    def merge(self) -> None:
+    def merge(self, accumulate: str = "fp32") -> None:
+        """Fold LoRA into the base weight.
+
+        accumulate="fp32": add in float32, then store the result in the base dtype.
+        accumulate="bf16": add directly in the base dtype (the lossy in-place baseline).
+        accumulate="fp32_keep": add in float32 and leave the base weight in float32.
+        """
         if self.merged:
+            return
+        if accumulate != "fp32":
+            self._merge_alternate(accumulate)
             return
         delta = (self.lora_B.float() @ self.lora_A.float()) * self.scaling
         self._orig_weight = self.base_layer.weight.data.detach().cpu().clone()
@@ -67,6 +78,33 @@ class LoRALinear(nn.Module):
         ).to(dtype=self.base_layer.weight.dtype)
         self.base_layer.weight.data.copy_(merged)
         self.merged = True
+        self._merge_mode = "fp32"
+
+    @torch.no_grad()
+    def _merge_alternate(self, accumulate: str) -> None:
+        weight = self.base_layer.weight
+        self._orig_weight = weight.data.detach().cpu().clone()
+        if accumulate == "bf16":
+            dtype = weight.dtype
+            delta = (self.lora_B.detach().to(dtype=dtype) @ self.lora_A.detach().to(dtype=dtype)) * self.scaling
+            merged = weight.data + delta.to(device=weight.device, dtype=dtype)
+            weight.data.copy_(merged.to(dtype=dtype))
+            self.merged = True
+            self._merge_mode = "bf16"
+            return
+        if accumulate == "fp32_keep":
+            delta = (self.lora_B.detach().float() @ self.lora_A.detach().float()) * self.scaling
+            merged = weight.data.detach().float() + delta.to(device=weight.device)
+            self.base_layer.weight = nn.Parameter(merged, requires_grad=False)
+            if self.base_layer.bias is not None:
+                self._orig_bias = self.base_layer.bias.data.detach().cpu().clone()
+                self.base_layer.bias = nn.Parameter(
+                    self.base_layer.bias.data.detach().float(), requires_grad=False
+                )
+            self.merged = True
+            self._merge_mode = "fp32_keep"
+            return
+        raise ValueError(f"Unknown LoRA merge accumulate mode: {accumulate!r}")
 
     @torch.no_grad()
     def unmerge(self) -> None:
@@ -74,13 +112,31 @@ class LoRALinear(nn.Module):
             return
         if self._orig_weight is None:
             raise RuntimeError("Missing cached original weight for LoRALinear.unmerge()")
+        if getattr(self, "_merge_mode", "fp32") == "fp32_keep":
+            restored = self._orig_weight.to(
+                device=self.base_layer.weight.device, dtype=self._orig_weight.dtype
+            )
+            self.base_layer.weight = nn.Parameter(restored, requires_grad=False)
+            if self._orig_bias is not None:
+                restored_bias = self._orig_bias.to(
+                    device=self.base_layer.weight.device, dtype=self._orig_bias.dtype
+                )
+                self.base_layer.bias = nn.Parameter(restored_bias, requires_grad=False)
+                self._orig_bias = None
+            self._orig_weight = None
+            self.merged = False
+            self._merge_mode = "fp32"
+            return
         self.base_layer.weight.data.copy_(
             self._orig_weight.to(device=self.base_layer.weight.device, dtype=self.base_layer.weight.dtype)
         )
         self._orig_weight = None
         self.merged = False
+        self._merge_mode = "fp32"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.merged and getattr(self, "_merge_mode", "fp32") == "fp32_keep":
+            return self.base_layer(x.to(dtype=self.base_layer.weight.dtype)).to(dtype=x.dtype)
         base_out = self.base_layer(x)
         if not self.enabled or self.merged:
             return base_out
@@ -159,11 +215,11 @@ def disable_lora(model: nn.Module):
             module.enabled = state
 
 
-def merge_lora(model: nn.Module) -> int:
+def merge_lora(model: nn.Module, accumulate: str = "fp32") -> int:
     """Fold LoRA deltas into base linear weights for zero-overhead inference."""
     count = 0
     for _, module in iter_lora_modules(model):
-        module.merge()
+        module.merge(accumulate=accumulate)
         count += 1
     return count
 

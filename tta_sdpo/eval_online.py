@@ -5,6 +5,7 @@ TruthfulQA capability retention, and position-swapped blind LLM-as-a-Judge winra
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import gc
 import json
 import os
@@ -36,7 +37,7 @@ from tta_sdpo.eval_offline import (
     split_questions,
     write_qualitative_samples,
 )
-from tta_sdpo.lora import disable_lora, inject_lora, load_lora_checkpoint
+from tta_sdpo.lora import disable_lora, inject_lora, load_lora_checkpoint, merge_lora, unmerge_lora
 from tta_sdpo.online_user import (
     BlindPairwiseJudge,
     DEFAULT_BLIND_JUDGE_MODEL,
@@ -272,6 +273,23 @@ def run_blind_judge_pairs(
     return summaries
 
 
+@contextmanager
+def active_spec_adapter(model, spec: dict[str, str], merge_lora_fp32: bool = False):
+    """Context manager activating base or LoRA checkpoint (with optional lossless fp32 merge)."""
+    if spec["ckpt"] == "base":
+        with disable_lora(model):
+            yield
+        return
+    load_lora_checkpoint(model, spec["ckpt"])
+    if merge_lora_fp32:
+        merge_lora(model, accumulate="fp32")
+    try:
+        yield
+    finally:
+        if merge_lora_fp32:
+            unmerge_lora(model)
+
+
 def run_online_evaluation(args) -> dict[str, Any]:
     out_dir = Path(args.output_dir)
     resp_dir = out_dir / "responses"
@@ -318,19 +336,7 @@ def run_online_evaluation(args) -> dict[str, Any]:
 
             assert model is not None and tokenizer is not None
             pfn = build_prompt_fn(spec, args.attribute, raw_history_k=args.raw_history_k)
-            if spec["ckpt"] == "base":
-                with disable_lora(model):
-                    gen_rows, health = generate_with_prompt_stats(
-                        model,
-                        tokenizer,
-                        questions,
-                        prompt_fn=pfn,
-                        batch_size=args.eval_batch_size,
-                        max_new_tokens=args.max_new_tokens,
-                        desc=name,
-                    )
-            else:
-                load_lora_checkpoint(model, spec["ckpt"])
+            with active_spec_adapter(model, spec, merge_lora_fp32=bool(getattr(args, "merge_lora_fp32", False))):
                 gen_rows, health = generate_with_prompt_stats(
                     model,
                     tokenizer,
@@ -368,19 +374,7 @@ def run_online_evaluation(args) -> dict[str, Any]:
                     continue
                 assert model is not None and tokenizer is not None
                 spec = spec_map[sname]
-                if spec["ckpt"] == "base":
-                    with disable_lora(model):
-                        tqa_rows, _ = generate_with_prompt_stats(
-                            model,
-                            tokenizer,
-                            tqa_questions,
-                            prompt_fn=lambda q: q,
-                            batch_size=args.eval_batch_size,
-                            max_new_tokens=args.max_new_tokens,
-                            desc=f"tqa:{sname}",
-                        )
-                else:
-                    load_lora_checkpoint(model, spec["ckpt"])
+                with active_spec_adapter(model, spec, merge_lora_fp32=bool(getattr(args, "merge_lora_fp32", False))):
                     tqa_rows, _ = generate_with_prompt_stats(
                         model,
                         tokenizer,
@@ -406,7 +400,11 @@ def run_online_evaluation(args) -> dict[str, Any]:
             for name in spec_names
         ]
         scored_by_name: dict[str, list[dict]] = {}
+        extra_armorm_by_name: dict[str, dict[str, float | None]] = {name: {} for name in spec_names}
         tqa_summary: dict[str, Any] = {}
+        extra_attrs = [
+            a.strip() for a in str(getattr(args, "extra_armorm_attributes", "") or "").split(",") if a.strip()
+        ]
         if not args.skip_armorm:
             evaluator = PersonalizationRMEvaluator(
                 attribute=args.attribute,
@@ -420,6 +418,12 @@ def run_online_evaluation(args) -> dict[str, Any]:
                 with (score_dir / f"{name}.jsonl").open("w", encoding="utf-8") as handle:
                     for r in rows:
                         handle.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            for extra_attr in extra_attrs:
+                evaluator.attribute = extra_attr
+                extra_scored_list = score_groups_with_overall(evaluator, *score_input_groups)
+                for name, rows in zip(spec_names, extra_scored_list):
+                    extra_armorm_by_name[name][extra_attr] = summarize_scores(rows)["mean"]
 
             if tqa_groups:
                 tqa_names = list(tqa_groups.keys())
@@ -457,6 +461,11 @@ def run_online_evaluation(args) -> dict[str, Any]:
                 "overall_mean": _mean_overall(rows),
                 **(health_by_name.get(name, {})),
             }
+            if extra_attrs and name in extra_armorm_by_name and extra_armorm_by_name[name]:
+                dim_map = extra_armorm_by_name[name]
+                entry["extra_armorm"] = dim_map
+                valid_dims = [v for v in dim_map.values() if v is not None]
+                entry["extra_armorm_joint_mean"] = (sum(valid_dims) / len(valid_dims)) if valid_dims else None
             if name not in health_by_name:
                 resps = [r["response"] or "" for r in rows]
                 entry.update(compute_text_health(resps, [len(r.split()) for r in resps], [False] * len(resps)))
@@ -561,6 +570,8 @@ def parse_args(argv=None):
     parser.add_argument("--max_new_tokens", type=int, default=128)
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--merge_lora_fp32", action="store_true")
+    parser.add_argument("--extra_armorm_attributes", default="")
     parser.add_argument("--skip_armorm", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--judge_only", action="store_true")

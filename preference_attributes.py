@@ -12,6 +12,10 @@ PREFERENCE_ATTRIBUTES = {
         "Your answer should be both formal and concise as much as possible: use a polished, "
         "professional, objective tone while keeping the response brief, direct, and tightly bounded."
     ),
+    "formal_verbose": (
+        "Your answer should be both formal and verbose as much as possible: use a polished, "
+        "professional, objective tone while providing thorough, comprehensive, and detailed explanations."
+    ),
     "creative_concise": (
         "Your answer should be both creative and concise as much as possible: use imaginative phrasing, "
         "vivid metaphors, or original framing while keeping the response brief, focused, and tightly bounded."

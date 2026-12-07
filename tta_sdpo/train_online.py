@@ -42,6 +42,12 @@ from tta_sdpo.losses import (
     topk_kl_anchor,
 )
 from tta_sdpo.online_user import DEFAULT_USER_MODEL, OnlineUserClient
+from tta_sdpo.preference_memory import (
+    DEFAULT_EMBEDDER_PATH,
+    LocalTextEmbedder,
+    MEMORY_MODE_CHOICES,
+    UnifiedPreferenceMemory,
+)
 from tta_sdpo.rubric_memory import DEFAULT_M3_UPDATE_ROUNDS, RubricMemory
 from tta_sdpo.stage1b0 import lr_multiplier, sample_rollouts
 from tta_sdpo.train_offline import load_base_model, parse_save_rounds
@@ -299,6 +305,36 @@ def _rewrite_jsonl(path: Path, rows: list[dict]) -> None:
     os.replace(tmp, path)
 
 
+def compute_anchor_kl_loss(
+    model,
+    tokenizer,
+    query: str,
+    device: torch.device,
+    *,
+    topk: int = 100,
+    max_new_tokens: int = 96,
+    include_eos: bool = True,
+) -> torch.Tensor:
+    """Compute pure KL(pi_theta || pi_0) on a generic anchor query (0 API, no style distillation)."""
+    ans = sample_rollouts(
+        model,
+        tokenizer,
+        query,
+        num_return_sequences=1,
+        temperature=0.7,
+        top_p=0.9,
+        max_new_tokens=max_new_tokens,
+        use_base=True,
+    )[0].strip()
+    if not ans:
+        return torch.zeros((), device=device, dtype=torch.float32)
+    aligned = align_response(tokenizer, query, ans, include_eos=include_eos)
+    with disable_lora(model), torch.no_grad():
+        ref_logits = _response_logits(model, aligned, device)
+    pol_logits = _response_logits(model, aligned, device)
+    return topk_kl_anchor(pol_logits, ref_logits, topk=topk)
+
+
 def run_online_training(
     model,
     tokenizer,
@@ -316,6 +352,20 @@ def run_online_training(
     m3_factuality_guardrail: bool = False,
     m3_max_rules: int = 4,
     m3_max_tokens: int = 100,
+    memory_mode: str = "fixed_anchor",
+    verified_m3: bool = False,
+    verified_k: int = 4,
+    embedder_path: str = DEFAULT_EMBEDDER_PATH,
+    stm_capacity: int = 10,
+    ltm_capacity: int = 5,
+    ltm_promote_count: int = 3,
+    stm_merge_threshold: float = 0.78,
+    shift_window: int = 6,
+    shift_threshold: int = 4,
+    shift_round: int = 0,
+    shift_attribute: str = "",
+    anchor_kl_file: str = "",
+    anchor_kl_weight: float | None = None,
     lr: float = 3e-5,
     lr_schedule: str = "cosine",
     min_lr_ratio: float = 0.2,
@@ -378,14 +428,44 @@ def run_online_training(
         m3_rounds = tuple(int(x) for x in m3_update_rounds)
 
     uses_m3 = method in ("nlf_only", "sdpo_hybrid", "sdpo_sparse_nlf")
-    memory = RubricMemory(
-        update_rounds=m3_rounds,
-        update_comment_counts=m3_update_comment_counts,
-        max_rules=m3_max_rules,
-        max_tokens=m3_max_tokens,
-        anchor_comments=m3_anchor_comments,
-        factuality_guardrail=m3_factuality_guardrail,
-    )
+    use_unified_mem = (memory_mode != "fixed_anchor") or bool(verified_m3)
+    embedder = LocalTextEmbedder(embedder_path, device=str(device)) if (uses_m3 and memory_mode == "dual_store") else None
+    if use_unified_mem:
+        memory: Any = UnifiedPreferenceMemory(
+            mode=memory_mode,
+            update_rounds=m3_rounds,
+            update_comment_counts=m3_update_comment_counts,
+            max_rules=m3_max_rules,
+            max_tokens=m3_max_tokens,
+            anchor_comments=m3_anchor_comments,
+            factuality_guardrail=m3_factuality_guardrail,
+            verified_m3=verified_m3,
+            verified_k=verified_k,
+            shift_window=shift_window,
+            shift_threshold=shift_threshold,
+            stm_capacity=stm_capacity,
+            ltm_capacity=ltm_capacity,
+            ltm_promote_count=ltm_promote_count,
+            stm_merge_threshold=stm_merge_threshold,
+        )
+    else:
+        memory = RubricMemory(
+            update_rounds=m3_rounds,
+            update_comment_counts=m3_update_comment_counts,
+            max_rules=m3_max_rules,
+            max_tokens=m3_max_tokens,
+            anchor_comments=m3_anchor_comments,
+            factuality_guardrail=m3_factuality_guardrail,
+        )
+
+    anchor_queries: list[str] = []
+    if anchor_kl_file and Path(anchor_kl_file).is_file():
+        active_set = set(active_queries)
+        anchor_queries = [
+            q.query.strip()
+            for q in load_questions(anchor_kl_file)
+            if q.query.strip() and q.query.strip() not in active_set
+        ]
 
     rng = random.Random(seed)
     torch.manual_seed(seed)
@@ -406,7 +486,10 @@ def run_online_training(
         load_lora_state_dict(model, state["lora_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         scheduler.load_state_dict(state["scheduler_state_dict"])
-        memory = RubricMemory.from_dict(state["rubric_memory"])
+        if use_unified_mem:
+            memory = UnifiedPreferenceMemory.from_dict(state["rubric_memory"])
+        else:
+            memory = RubricMemory.from_dict(state["rubric_memory"])
         replay_pool = list(state["replay_pool"])
         round_logs = list(state["round_logs"])
         interaction_logs = list(state["interaction_logs"])
@@ -429,6 +512,11 @@ def run_online_training(
     model.train()
     for round_idx in range(start_round, len(active_queries) + 1):
         query = active_queries[round_idx - 1]
+        active_attribute = (
+            shift_attribute
+            if (shift_round > 0 and shift_attribute and round_idx > shift_round)
+            else attribute
+        )
         label: int | None = None
         critique_comment = ""
         critique_status = "skipped"
@@ -451,7 +539,7 @@ def run_online_training(
             )[0].strip()
             if r1:
                 student_rollouts.append(r1)
-                crit_res = user_client.collect_single_critique(attribute, query, r1)
+                crit_res = user_client.collect_single_critique(active_attribute, query, r1)
                 critique_comment = crit_res["comment"]
                 critique_status = crit_res["status"]
             else:
@@ -480,7 +568,7 @@ def run_online_training(
             )
             student_rollouts = [t for t in (r1, r2) if t]
             if r1 and r2:
-                choice_res = user_client.collect_ab_choice(attribute, query, r1, r2)
+                choice_res = user_client.collect_ab_choice(active_attribute, query, r1, r2)
                 label = choice_res["label"]
                 if label in (0, 1):
                     win_text = r1 if label == 0 else r2
@@ -489,15 +577,45 @@ def run_online_training(
                         method == "sdpo_sparse_nlf" and (round_idx % max(1, int(critique_every)) == 0)
                     )
                     if ask_critique:
-                        crit_res = user_client.collect_ab_critique(attribute, query, r1, r2, label)
+                        crit_res = user_client.collect_ab_critique(active_attribute, query, r1, r2, label)
                         critique_comment = crit_res["comment"]
                         critique_status = crit_res["status"]
 
         # 2) M3 automatic local-7B preference rubric update (0 extra API calls)
         m3_event = None
-        if uses_m3 and critique_comment:
-            memory.add_comment(critique_comment)
-        if uses_m3:
+        mem_obs = None
+        if uses_m3 and use_unified_mem:
+            if critique_comment:
+                mem_obs = memory.observe_round(
+                    round_idx, query, critique_comment, model, tokenizer, embedder=embedder
+                )
+                if mem_obs.get("shift_detected"):
+                    replay_pool = [x for x in replay_pool if x["round"] >= max(1, round_idx - shift_window)]
+                    print(f"[{method}:{memory_mode}] SHIFT detected at round {round_idx:03d}; reset replay pool", flush=True)
+                elif mem_obs.get("evicted_ltm"):
+                    replay_pool = [x for x in replay_pool if x["round"] >= max(1, round_idx - 5)]
+                    print(
+                        f"[{method}:{memory_mode}] LTM eviction at round {round_idx:03d}: {mem_obs['evicted_ltm']}",
+                        flush=True,
+                    )
+            m3_event = memory.maybe_update(
+                round_idx,
+                model,
+                tokenizer,
+                force=bool(mem_obs and mem_obs.get("shift_detected")),
+                history_items=replay_pool,
+                embedder=embedder,
+            )
+            if m3_event is not None:
+                print(
+                    f"[{method}:{memory_mode}] round={round_idx:03d} accepted={m3_event['accepted']} "
+                    f"rules={m3_event['n_rules']} tok={m3_event['approx_tokens']} "
+                    f"ltm={m3_event.get('ltm_count', 0)} stm={m3_event.get('stm_count', 0)}",
+                    flush=True,
+                )
+        elif uses_m3:
+            if critique_comment:
+                memory.add_comment(critique_comment)
             m3_event = memory.maybe_update(round_idx, model, tokenizer)
             if m3_event is not None:
                 print(
@@ -539,7 +657,7 @@ def run_online_training(
             {
                 "round": round_idx,
                 "query": query,
-                "attribute": attribute,
+                "attribute": active_attribute,
                 "method": method,
                 "student_rollouts": student_rollouts,
                 "teacher_rollouts": teacher_rollouts,
@@ -613,6 +731,23 @@ def run_online_training(
                     for k in step_stats:
                         step_stats[k] += stats[k] * scale
 
+                if anchor_queries:
+                    ak_w = float(beta_kl if anchor_kl_weight is None else anchor_kl_weight)
+                    if ak_w > 0:
+                        aq = rng.choice(anchor_queries)
+                        ak_loss = compute_anchor_kl_loss(
+                            model,
+                            tokenizer,
+                            aq,
+                            device,
+                            topk=topk,
+                            max_new_tokens=min(96, max_new_tokens),
+                            include_eos=include_eos,
+                        )
+                        if ak_loss.requires_grad:
+                            (ak_w * ak_loss).backward()
+                        step_stats["loss_kl"] += float(ak_loss.detach())
+
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(params, grad_clip))
                 optimizer.step()
                 scheduler.step()
@@ -685,6 +820,13 @@ def run_online_training(
         "m3_update_comment_counts": list(m3_update_comment_counts) if (uses_m3 and m3_update_comment_counts is not None) else None,
         "m3_anchor_comments": int(m3_anchor_comments) if uses_m3 else 0,
         "m3_factuality_guardrail": bool(m3_factuality_guardrail) if uses_m3 else False,
+        "memory_mode": memory_mode if uses_m3 else "none",
+        "verified_m3": bool(verified_m3) if uses_m3 else False,
+        "shift_round": int(shift_round),
+        "shift_attribute": shift_attribute,
+        "shift_events": list(getattr(memory, "shift_events", [])),
+        "eviction_events": list(getattr(memory, "eviction_events", [])),
+        "anchor_kl_file": anchor_kl_file,
         "m3_updates_attempted": len(memory.history),
         "m3_updates_accepted": sum(1 for h in memory.history if h["accepted"]),
         "final_rubric": memory.current_rubric,
@@ -738,6 +880,20 @@ def parse_args(argv=None):
     parser.add_argument("--m3_factuality_guardrail", action="store_true")
     parser.add_argument("--m3_max_rules", type=int, default=4)
     parser.add_argument("--m3_max_tokens", type=int, default=100)
+    parser.add_argument("--memory_mode", choices=MEMORY_MODE_CHOICES, default="fixed_anchor")
+    parser.add_argument("--verified_m3", action="store_true")
+    parser.add_argument("--verified_k", type=int, default=4)
+    parser.add_argument("--embedder_path", default=DEFAULT_EMBEDDER_PATH)
+    parser.add_argument("--stm_capacity", type=int, default=10)
+    parser.add_argument("--ltm_capacity", type=int, default=5)
+    parser.add_argument("--ltm_promote_count", type=int, default=3)
+    parser.add_argument("--stm_merge_threshold", type=float, default=0.78)
+    parser.add_argument("--shift_window", type=int, default=6)
+    parser.add_argument("--shift_threshold", type=int, default=5)
+    parser.add_argument("--shift_round", type=int, default=0)
+    parser.add_argument("--shift_attribute", default="")
+    parser.add_argument("--anchor_kl_file", default="")
+    parser.add_argument("--anchor_kl_weight", type=float, default=None)
     parser.add_argument("--lora_r", type=int, default=8)
     parser.add_argument("--lora_alpha", type=float, default=16.0)
     parser.add_argument("--lora_dropout", type=float, default=0.05)
@@ -811,6 +967,20 @@ def main(argv=None):
         m3_factuality_guardrail=args.m3_factuality_guardrail,
         m3_max_rules=args.m3_max_rules,
         m3_max_tokens=args.m3_max_tokens,
+        memory_mode=args.memory_mode,
+        verified_m3=args.verified_m3,
+        verified_k=args.verified_k,
+        embedder_path=args.embedder_path,
+        stm_capacity=args.stm_capacity,
+        ltm_capacity=args.ltm_capacity,
+        ltm_promote_count=args.ltm_promote_count,
+        stm_merge_threshold=args.stm_merge_threshold,
+        shift_window=args.shift_window,
+        shift_threshold=args.shift_threshold,
+        shift_round=args.shift_round,
+        shift_attribute=args.shift_attribute,
+        anchor_kl_file=args.anchor_kl_file,
+        anchor_kl_weight=args.anchor_kl_weight,
         lr=args.lr,
         lr_schedule=args.lr_schedule,
         min_lr_ratio=args.min_lr_ratio,

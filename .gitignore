@@ -33,8 +33,8 @@ outputs/
 # Scripts may contain API keys / endpoints
 scripts/
 
-# Linked / external data (not part of the small controlled set)
-data/HelpSteer_train.json
+# Data directory (stay on disk, not tracked)
+data/
 
 # Editor / OS
 .DS_Store

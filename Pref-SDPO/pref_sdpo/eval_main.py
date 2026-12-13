@@ -1,0 +1,510 @@
+"""Unified evaluation, merge_lora_fp32 numerical equivalence check, latency benchmark, and GPU/CPU split."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import torch
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from rm_eval import PersonalizationRMEvaluator, Question, make_score_rows, summarize_scores  # noqa: E402
+from pref_sdpo.baselines import is_parametric_method, uses_memory_prompt  # noqa: E402
+from pref_sdpo.datasets import (  # noqa: E402
+    HELPSTEER2_DATASETS,
+    PRELUDE_DATASETS,
+    load_helpsteer2_split,
+    load_prelude_split,
+    normalized_edit_cost,
+)
+from pref_sdpo.lora import (  # noqa: E402
+    inject_lora,
+    load_lora_checkpoint,
+    merge_lora_fp32,
+    verify_merge_lora_fp32_equivalence,
+)
+from pref_sdpo.templates import (  # noqa: E402
+    DEFAULT_SYSTEM_PROMPT,
+    apply_chat_template_safe,
+    as_id_list,
+    assert_no_thinking_leak,
+    get_pad_token_id,
+    load_backbone,
+    teacher_user,
+)
+from pref_sdpo.user_sim import UserSimulatorClient, assert_role_isolation  # noqa: E402
+
+DEFAULT_ARMORM_PATH = "/data/zhujiajun/LLM/ArmoRM-Llama3-8B-v0.1"
+
+
+@torch.inference_mode()
+def _generate_batch(
+    model,
+    tokenizer,
+    model_family: str,
+    user_texts: list[str],
+    *,
+    batch_size: int = 32,
+    max_new_tokens: int = 256,
+) -> tuple[list[str], float, int, float, list[bool], list[int]]:
+    device = next(model.parameters()).device
+    prev_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    pad_id = get_pad_token_id(tokenizer)
+    eos_id = tokenizer.eos_token_id
+    model.eval()
+
+    responses: list[str] = []
+    eos_flags: list[bool] = []
+    per_item_prompt_toks: list[int] = []
+    stops = 0
+    think_leaks = 0
+    prompt_toks_total = 0
+
+    try:
+        for start in range(0, len(user_texts), batch_size):
+            chunk = user_texts[start : start + batch_size]
+            prompts = [
+                apply_chat_template_safe(
+                    tokenizer,
+                    model_family,
+                    [
+                        {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                        {"role": "user", "content": u},
+                    ],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                for u in chunk
+            ]
+            encoded = tokenizer(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
+            p_width = encoded["input_ids"].shape[1]
+            mask_sums = encoded["attention_mask"].sum(dim=1).tolist()
+            for ptok in mask_sums:
+                ptok_i = int(ptok)
+                per_item_prompt_toks.append(ptok_i)
+                prompt_toks_total += ptok_i
+            gen = model.generate(
+                **encoded,
+                do_sample=False,
+                num_beams=1,
+                max_new_tokens=max_new_tokens,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+            )
+            for seq in gen[:, p_width:]:
+                ids = seq.tolist()
+                hit_eos = bool(eos_id is not None and eos_id in ids)
+                if hit_eos:
+                    stops += 1
+                eos_flags.append(hit_eos)
+                txt = tokenizer.decode(seq, skip_special_tokens=True).strip()
+                if model_family == "qwen3":
+                    try:
+                        assert_no_thinking_leak(txt, ids, tokenizer)
+                    except AssertionError:
+                        think_leaks += 1
+                responses.append(txt)
+    finally:
+        tokenizer.padding_side = prev_side
+
+    n = max(len(user_texts), 1)
+    return responses, stops / n, think_leaks, prompt_toks_total / n, eos_flags, per_item_prompt_toks
+
+
+def run_verify_merge(
+    model,
+    tokenizer,
+    model_family: str,
+    queries: list[str],
+    *,
+    num_prompts: int = 16,
+    max_new_tokens: int = 64,
+) -> dict[str, Any]:
+    device = next(model.parameters()).device
+    pad_id = get_pad_token_id(tokenizer)
+    input_ids_list: list[torch.Tensor] = []
+    model.eval()
+    with torch.no_grad():
+        for q in queries[:num_prompts]:
+            prompt_str = apply_chat_template_safe(
+                tokenizer,
+                model_family,
+                [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}, {"role": "user", "content": q}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            p_ids = as_id_list(tokenizer.encode(prompt_str, add_special_tokens=False))
+            p_t = torch.tensor([p_ids], dtype=torch.long, device=device)
+            gen = model.generate(
+                input_ids=p_t,
+                attention_mask=torch.ones_like(p_t),
+                do_sample=False,
+                num_beams=1,
+                max_new_tokens=max_new_tokens,
+                pad_token_id=pad_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+            input_ids_list.append(gen)
+    return verify_merge_lora_fp32_equivalence(model, input_ids_list, max_abs_tol=0.002)
+
+
+def run_bench_latency(
+    model,
+    tokenizer,
+    model_family: str,
+    user_prompts: list[str],
+    *,
+    warmup: int = 20,
+    num_queries: int = 20,
+    max_new_tokens: int = 128,
+) -> dict[str, float]:
+    device = next(model.parameters()).device
+    pad_id = get_pad_token_id(tokenizer)
+    model.eval()
+
+    def _run_one(u: str) -> int:
+        p_str = apply_chat_template_safe(
+            tokenizer,
+            model_family,
+            [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}, {"role": "user", "content": u}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        p_ids = as_id_list(tokenizer.encode(p_str, add_special_tokens=False))
+        inp = torch.tensor([p_ids], dtype=torch.long, device=device)
+        with torch.no_grad():
+            model.generate(
+                input_ids=inp,
+                attention_mask=torch.ones_like(inp),
+                do_sample=False,
+                num_beams=1,
+                max_new_tokens=max_new_tokens,
+                pad_token_id=pad_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+        return len(p_ids)
+
+    pool = [user_prompts[i % len(user_prompts)] for i in range(max(warmup, num_queries))]
+    for u in pool[:warmup]:
+        _run_one(u)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    tok_counts = [_run_one(u) for u in pool[:num_queries]]
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "warmup": int(warmup),
+        "num_queries": int(num_queries),
+        "mean_prompt_tokens": round(sum(tok_counts) / max(len(tok_counts), 1), 2),
+        "ms_per_query": round(elapsed_ms / max(len(tok_counts), 1), 2),
+    }
+
+
+def _generate_and_save(
+    args,
+    run_dir: Path,
+    train_summary: dict[str, Any],
+    *,
+    backbone: str,
+    dataset: str,
+    method: str,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    rubric = str(train_summary.get("final_rubric") or "")
+    ckpt_path = args.ckpt or train_summary.get("checkpoint_path")
+
+    tokenizer, model, model_family = load_backbone(backbone, device=args.device, dtype=args.dtype)
+    parametric = is_parametric_method(method) and ckpt_path and Path(ckpt_path).is_file()
+    if parametric:
+        inject_lora(model, r=8, alpha=16.0, dropout=0.0)
+        load_lora_checkpoint(model, ckpt_path)
+
+    user_id = train_summary.get("user_id")
+    if dataset in PRELUDE_DATASETS:
+        split = load_prelude_split(dataset, seed, user_id=user_id)
+        u_id = user_id or split["user_ids"][0]
+        user_id = u_id
+        test_items = split["users"][u_id]["test"]
+        is_prelude = True
+        raw_queries = [x["prompt"] for x in test_items]
+    elif dataset in HELPSTEER2_DATASETS:
+        split = load_helpsteer2_split(dataset, seed)
+        test_items = split["test"]
+        is_prelude = False
+        raw_queries = [x["query"] for x in test_items]
+    else:
+        raise ValueError(f"Unknown dataset={dataset!r}")
+
+    if args.max_eval_samples and args.max_eval_samples > 0:
+        test_items = test_items[: args.max_eval_samples]
+        raw_queries = raw_queries[: args.max_eval_samples]
+
+    merge_check = None
+    if args.verify_merge_fp32 and parametric:
+        merge_check = run_verify_merge(model, tokenizer, model_family, raw_queries, num_prompts=16, max_new_tokens=64)
+
+    if parametric:
+        merge_lora_fp32(model)
+
+    use_mem = uses_memory_prompt(method)
+    eval_prompts = [
+        teacher_user(q, guideline=rubric) if (use_mem and rubric.strip()) else q
+        for q in raw_queries
+    ]
+
+    responses, eos_rate, think_leaks, mean_prompt_toks, eos_flags, per_item_ptoks = _generate_batch(
+        model,
+        tokenizer,
+        model_family,
+        eval_prompts,
+        batch_size=args.eval_batch_size,
+        max_new_tokens=args.max_new_tokens,
+    )
+
+    latency_info = None
+    if args.bench_latency:
+        latency_info = run_bench_latency(
+            model,
+            tokenizer,
+            model_family,
+            eval_prompts,
+            warmup=args.latency_warmup,
+            num_queries=args.latency_samples,
+            max_new_tokens=128,
+        )
+
+    del model, tokenizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    gen_rows: list[dict[str, Any]] = []
+    for item, raw_q, eval_p, resp, eos_hit, ptok in zip(
+        test_items, raw_queries, eval_prompts, responses, eos_flags, per_item_ptoks
+    ):
+        row: dict[str, Any] = {
+            "id": item["id"],
+            "query": raw_q,
+            "eval_prompt": eval_p,
+            "response": resp,
+            "eos_stopped": bool(eos_hit),
+            "prompt_tokens": int(ptok),
+            "uses_memory_prompt": use_mem,
+        }
+        if is_prelude:
+            row["user_id"] = item["user_id"]
+            row["task_kind"] = item["task_kind"]
+            row["article"] = item["article"]
+            row["user_pref"] = item["user_pref"]
+        else:
+            row["attribute"] = item["attribute"]
+        gen_rows.append(row)
+
+    gen_path = run_dir / "eval_generations.jsonl"
+    lines = [json.dumps(r, ensure_ascii=False) for r in gen_rows]
+    gen_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    gen_meta = {
+        "backbone": backbone,
+        "model_family": model_family,
+        "dataset": dataset,
+        "user_id": user_id,
+        "method": method,
+        "seed": seed,
+        "num_eval": len(gen_rows),
+        "uses_memory_prompt": use_mem,
+        "eos_stop_rate": round(eos_rate, 4),
+        "think_leak_count": int(think_leaks),
+        "mean_prompt_tokens": round(mean_prompt_toks, 2),
+        "merge_fp32_check": merge_check,
+        "latency": latency_info,
+    }
+    (run_dir / "eval_gen_meta.json").write_text(
+        json.dumps(gen_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return gen_rows, gen_meta
+
+
+def _score_prelude_rows(args, run_dir: Path, gen_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    assert_role_isolation(args.sim_model, args.judge_model, offline_mock=args.offline_mock_sim)
+
+    api_mode = "offline_mock" if args.offline_mock_sim else "openai_compat"
+    sim_model_name = "offline_mock" if args.offline_mock_sim else args.sim_model
+    judge_model_name = "offline_mock" if args.offline_mock_sim else args.judge_model
+    cache_path = None if args.cache_dir else (run_dir / "eval_sim_cache.json")
+
+    edit_sim = UserSimulatorClient(
+        api_mode=api_mode,
+        model=sim_model_name,
+        cache_dir=args.cache_dir,
+        cache_path=cache_path,
+    )
+    pref_judge = UserSimulatorClient(
+        api_mode=api_mode,
+        model=judge_model_name,
+        cache_dir=args.cache_dir,
+        cache_path=cache_path,
+    )
+
+    def _score_one(row: dict[str, Any]) -> tuple[float, int]:
+        resp = str(row["response"])
+        ed = edit_sim.simulate_prelude_edit(row["task_kind"], row["article"], resp, row["user_pref"])
+        cost = 0.0 if ed["accepted"] else normalized_edit_cost(resp, ed["edited"])
+        acc = 1 if pref_judge.judge_prelude_resolution(row["task_kind"], row["article"], resp, row["user_pref"]) else 0
+        return cost, acc
+
+    workers = max(1, int(args.score_workers))
+    if workers > 1 and len(gen_rows) > 1 and not args.offline_mock_sim:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_score_one, gen_rows))
+    else:
+        results = [_score_one(r) for r in gen_rows]
+
+    costs = [r[0] for r in results]
+    acc_hits = sum(r[1] for r in results)
+    n = max(len(gen_rows), 1)
+    return {
+        "edit_cost": round(sum(costs) / n, 2),
+        "pref_acc": round(100.0 * acc_hits / n, 2),
+        "sim_model": sim_model_name,
+        "judge_model": judge_model_name,
+        "sim_api_calls": edit_sim.external_api_calls,
+        "judge_api_calls": pref_judge.external_api_calls,
+        "external_api_calls": edit_sim.external_api_calls + pref_judge.external_api_calls,
+        "cache_hits": edit_sim.cache_hits + pref_judge.cache_hits,
+        "sim_parse_failures": edit_sim.parse_failures,
+        "judge_parse_failures": pref_judge.parse_failures,
+    }
+
+
+def evaluate_run(args) -> dict[str, Any]:
+    if args.gen_only and args.score_only:
+        raise ValueError("Cannot specify both --gen_only and --score_only")
+
+    run_dir = Path(args.run_dir)
+    train_summary = json.loads((run_dir / "train_summary.json").read_text(encoding="utf-8"))
+    backbone = args.backbone or train_summary["backbone"]
+    dataset = args.dataset or train_summary["dataset"]
+    method = args.method or train_summary["method"]
+    seed = int(args.seed if args.seed is not None else train_summary["seed"])
+    is_prelude = dataset in PRELUDE_DATASETS
+
+    if args.score_only:
+        gen_path = run_dir / "eval_generations.jsonl"
+        meta_path = run_dir / "eval_gen_meta.json"
+        if not gen_path.is_file():
+            raise FileNotFoundError(f"--score_only requires {gen_path}")
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"--score_only requires {meta_path}")
+        with gen_path.open(encoding="utf-8") as handle:
+            gen_rows = [json.loads(line) for line in handle if line.strip()]
+        gen_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    else:
+        gen_rows, gen_meta = _generate_and_save(
+            args,
+            run_dir,
+            train_summary,
+            backbone=backbone,
+            dataset=dataset,
+            method=method,
+            seed=seed,
+        )
+        if args.gen_only:
+            print(f"[eval_main] Generated {len(gen_rows)} items to {run_dir / 'eval_generations.jsonl'}", flush=True)
+            return gen_meta
+
+    metrics: dict[str, Any] = {
+        "eos_stop_rate": gen_meta["eos_stop_rate"],
+        "think_leak_count": gen_meta["think_leak_count"],
+        "mean_prompt_tokens": gen_meta["mean_prompt_tokens"],
+    }
+
+    if is_prelude:
+        metrics.update(_score_prelude_rows(args, run_dir, gen_rows))
+    else:
+        attr = dataset[len("hs2_") :] if dataset in HELPSTEER2_DATASETS else str(gen_rows[0]["attribute"])
+        evaluator = PersonalizationRMEvaluator(
+            attribute=attr,
+            device=args.device,
+            rm_batch_size=args.rm_batch_size,
+            model_path=args.armorm_path,
+        )
+        qs = [Question(r["id"], r["query"]) for r in gen_rows]
+        ans = {r["id"]: r["response"] for r in gen_rows}
+        (srows,) = evaluator.score_groups(make_score_rows(qs, ans))
+        mean_if = float(summarize_scores(srows)["mean"])
+        metrics["armorm_if_100"] = round(100.0 * mean_if, 2)
+        metrics["armorm_if_raw"] = round(mean_if, 4)
+        metrics["external_api_calls"] = 0
+        del evaluator
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    out = {
+        "backbone": gen_meta["backbone"],
+        "model_family": gen_meta["model_family"],
+        "dataset": gen_meta["dataset"],
+        "user_id": gen_meta.get("user_id"),
+        "method": gen_meta["method"],
+        "seed": int(gen_meta["seed"]),
+        "num_eval": len(gen_rows),
+        "uses_memory_prompt": bool(gen_meta["uses_memory_prompt"]),
+        "metrics": metrics,
+        "merge_fp32_check": gen_meta.get("merge_fp32_check"),
+        "latency": gen_meta.get("latency"),
+    }
+    out_path = Path(args.output_path) if args.output_path else (run_dir / "eval_summary.json")
+    out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[eval_main] Saved {out_path}: metrics={metrics}", flush=True)
+    return out
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Pref-SDPO unified evaluation")
+    p.add_argument("--run_dir", required=True)
+    p.add_argument("--backbone", default=None)
+    p.add_argument("--dataset", default=None)
+    p.add_argument("--method", default=None)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--ckpt", default=None)
+    p.add_argument("--armorm_path", default=DEFAULT_ARMORM_PATH)
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--dtype", default="bfloat16")
+    p.add_argument("--eval_batch_size", type=int, default=32)
+    p.add_argument("--rm_batch_size", type=int, default=64)
+    p.add_argument("--max_new_tokens", type=int, default=256)
+    p.add_argument("--max_eval_samples", type=int, default=0)
+    p.add_argument("--verify_merge_fp32", action="store_true")
+    p.add_argument("--bench_latency", action="store_true")
+    p.add_argument("--latency_warmup", type=int, default=20)
+    p.add_argument("--latency_samples", type=int, default=20)
+    p.add_argument("--offline_mock_sim", action="store_true")
+    p.add_argument("--sim_model", default="offline_mock")
+    p.add_argument("--judge_model", default="offline_mock")
+    p.add_argument("--cache_dir", default=None)
+    p.add_argument("--gen_only", action="store_true")
+    p.add_argument("--score_only", action="store_true")
+    p.add_argument("--score_workers", type=int, default=8)
+    p.add_argument("--output_path", default=None)
+    return p.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    evaluate_run(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()

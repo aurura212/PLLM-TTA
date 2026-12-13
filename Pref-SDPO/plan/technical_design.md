@@ -11,13 +11,13 @@
 
 模型由两大紧密耦合的技术支柱构成，解决**无 Oracle Rubric 真实在线交互场景**下“文字偏好记忆如何无损编译为零提示个性化策略”的核心问题：
 
-1. **训练侧（去话题结构化记忆 + 闭环可教性编译）**：对原始异构反馈去噪、去话题提炼、跨题巩固与冲突更新，生成保留高保真操作措辞的结构化偏好记忆；在送入自蒸馏前，经**学生轨迹三维可教性探针 + 诊断驱动闭环重写**，将“对人类可读的笔记”编译为“对自教师概率分布可教的黄金准则 $P_u^*$”。*(注：结构化记忆模块将在 **Stage M0 通过 0-API 离线复验**在候选 A `Evidence-Backed Dual-Store` 与候选 B `Anti-Drift M3-Shift` 间实测二选一并正式锁定，详见 §2.3。)*
+1. **训练侧（去话题结构化记忆 + 闭环可教性编译）**：对原始异构反馈去噪、去话题提炼、跨题巩固与冲突更新，生成保留高保真操作措辞的结构化偏好记忆；在送入自蒸馏前，经**学生轨迹三维可教性探针 + 诊断驱动闭环重写**，将“对人类可读的笔记”编译为“对自教师概率分布可教的黄金准则 $P_u^*$”。*(注：经 **Stage M0 0-API 头对头复验**对比 `Evidence-Backed Dual-Store` 与 `Anti-Drift M3-Shift` 及历史对照，**`Evidence-Backed Dual-Store`（`--memory_backend evidence_dual_store`）唯一全项通过硬门槛并已正式锁定为主模型默认记忆架构**，详见 §2.3。)*
 2. **参数侧（在线混合支撑 SDPO-LoRA + 零提示合并部署）**：冻结基座权重，仅通过共享权重的自教师（`disable_lora`）在**学生 on-policy 轨迹与教师轨迹的混合支撑**上执行含 `<EOS>` 的 `Top-K Mixture JSD` 蒸馏与 `Anchor-KL` 通用保真，在线更新极轻量 LoRA（$r=8$），并在推理期通过 `merge_lora_fp32` 无损合并，彻底卸载文本记忆提示，实现**零偏好提示开销、超越多维冲突 ICL** 的单次前向推理。
 
 ```mermaid
 flowchart LR
     F["在线反馈流<br/>(PRELUDE编辑 / NLF批评)"] --> E["§2 去话题抽取/改写<br/>(Critique / Edit-Diff 双模)"]
-    E --> DS["§2 结构化偏好记忆<br/>(M0 0-API裁决: Opt-A Dual-Store vs Opt-B M3-Shift)"]
+    E --> DS["§2 结构化偏好记忆<br/>(Stage M0 已锁定: Evidence-Backed Dual-Store)"]
     DS --> C["§3 多候选编译 K=4<br/>(3-4条, ≤100 tok, 事实护栏)"]
     C --> P["§3 学生轨迹三维可教性探针<br/>M_adv / M_ent / M_ctrl (0 API)"]
     P -- "不达标: 失败诊断" --> RW["§3 1轮诊断驱动重写"] --> P
@@ -66,7 +66,7 @@ flowchart LR
 
 1. **长期记忆强化检查**：先与现有 $\text{LTM}$（容量上限 $C_{\text{LTM}} = 5$，**不做时间衰减**，从根本上免疫在线后期“残差批评漂移”）逐条计算余弦相似度。若 $\max_{r \in \text{LTM}} \cos(e(a), e(r)) \ge \theta_{\text{merge}} = 0.78$，仅累加该核心规则的支撑计数 `support_count += 1`，不新增条目。
 2. **短期缓冲聚类（`STM`）**：否则与 $\text{STM}$（FIFO 容量上限 $C_{\text{STM}} = 10$）匹配；若 $\cos \ge 0.78$ 且当前问题 $x_t$ 未计入过该条目，则跨题计数 `count += 1`（**严禁同一问题重复刷计数**，过滤单题偏执噪音）；否则新插入 $\text{STM}$ 尾部，超容时 FIFO 淘汰最老低频条目。
-3. **跨题频次晋升与逐条互斥替换**：当 $\text{STM}$ 某条目满足 `count >= c_promote`（`HelpSteer2` 100 轮默认 $c_{\text{promote}} = 3$；`PRELUDE` 单角色多文档长流按总轮次自适应设 $c_{\text{promote}} = 2$ 或 $3$）时晋升入 $\text{LTM}$。晋升瞬间由本地冻结基座执行**逐条互斥判定（`REPLACE k` vs `NONE`）**：
+3. **跨题频次晋升与逐条互斥替换**：当 $\text{STM}$ 某条目满足 `count >= c_promote`（`HelpSteer2` 50 轮默认 $c_{\text{promote}} = 3$；`PRELUDE` 单角色多文档长流按总轮次自适应设 $c_{\text{promote}} = 2$ 或 $3$）时晋升入 $\text{LTM}$。晋升瞬间由本地冻结基座执行**逐条互斥判定（`REPLACE k` vs `NONE`）**：
    - 若新规则与 $\text{LTM}[k]$ 为同一维度直接相反极性（如“详细展开” vs “极简两三句”），**仅原地替换第 $k$ 条**并标记旧偏好关联样本在后续重蒸馏中降权，其余正交维度（如 `formal`）无损保留；
    - 若不互斥（含存在张力但需协同满足的多维组合，如 `creative` + `concise`），则作为独立条目共存于 $\text{LTM}$；若超出 $C_{\text{LTM}}$ 则淘汰最小 `support_count` 条目。
 
@@ -87,7 +87,13 @@ flowchart LR
   1. **去话题单句改写前置**：每轮原始反馈先经本地冻结基座去话题改写为 1 句完整行为约束（避免 `PRELUDE` 长文编辑爆窗及单题实体噪声泄漏）再进入锚定滑窗。
   2. **防误重置双门控**：将转向判定由“单轮 7B 二分类”升级为**嵌入余弦反极性/语义冲突校验 + 连续多轮确认门控**，将静态流误触发压至 `0`，同时保留锚点滑窗丰富的原始操作上下文。
 
-> **裁决锁定规则**：Stage M0 依据 S1 静态零误触发（`False Shifts == 0`, `Noise Leak == False`）、S4A 四组 `IF/EOS`（显著超越老版 `Verified Dual-Store` 且不弱于 `Verified Fixed-Anchor`）与 S3 局部转向稳定性（`r080/r100` 无崩盘）综合裁决；若双方均过门槛且差距在 `±0.005` 内，优先锁定 **候选 A**。
+> **Stage M0 正式锁定裁决（2026-12-10）**：在 `Stage_M0_infra_and_smoke` 的 S1（静态防误触发）、S4A（闭环编译）与 S3（局部转向）同台 0-API 复验中，**候选 A（`evidence_dual_store`）是唯一全部通过三项硬门槛的架构**（`Macro = 0.6975`；S1 `False Shifts = 0`, `Noise Leak = False`, `S1 Mean IF = 0.6837`；S3 `R80/R100 Formal = 0.7311 / 127.6w`, `FC = 0.7528`；S4A `Mean IF = 0.6558`, 0 例 `EOS < 0.05`），而候选 B（`anti_drift_m3_shift`）因 S1 误触发 18 次及 S3 R80 塌缩未通过门禁。**正式锁定 `evidence_dual_store` 为主模型默认记忆后端**（`train_online.py` 默认 `--memory_backend evidence_dual_store`），并在 M0 实测中巩固了以下配套工程定型：
+> 1. **多轴精确归并防吞噬**：抽取与入库阶段通过 `infer_rule_axes` 与 `axes` 精确集合匹配记录多正交维度，防止 `concise` 优先匹配吞并 `formal` 槽位；过滤提示 `Rule:`/`Evidence:` 及 `tokens` 字样元泄漏；
+> 2. **正式-简洁双维编译器校准**：`DistillabilityCompiler` 探测生成窗口设为 `180` tokens（`wants_formal=True`），纳入在位 `current_rubric` 单调稳定性保留，并在 `wants_formal and wants_concise` 共现时激活 `formal_bullet_fragmentation` 门禁引导完整散文句式。
+>
+> **Stage M1 V2 修订锁定（2026-12-12，基于 M1.1 R50 审计 `112535` 与 V2 R50 试点 `112837`）**：
+> 1. **记忆与编译器鲁棒性加固**：`memory.py` 新增 `strip_source_proper_names` 拦截原题/改稿专名实体泄漏并从 `_FORMAL_CUE_RE` 剔除 `objective`；`compiler.py` 对 `formal_bullet_fragmentation` 与散文门禁增加 `not wants_bullets` 保护（防误伤 `PRELUDE` 要点型用户），移除 `"under 65 words"`/`'starting with "- "'` 模板元泄漏并新增 `meta_prompt_leak` 拦截，`_prepare_probe_pairs` 改为早期+近期分层探针窗且稳定期 `incumbent_bonus = 0.15`；
+> 2. **50 轮快速内化校准**：`HelpSteer2` 对齐 `PRELUDE` 统一为 **50 轮**交互预算，混合支撑默认 `teacher_support_weight = 0.7`（`0.7 tea + 0.3 stu`）、`jsd_scale = 2.0`、`lr = 5e-5`、`steps_per_round = 3`（实测 50 轮 `Pref-SDPO` 4-Mean 达 `68.75`，4/4 全任务零提示反超 `Online-ICL` `68.17` 与同预算 `Teacher-SFT` `66.78`）。
 
 ---
 
@@ -158,7 +164,7 @@ $$\mathcal{L}_{\text{SDPO}}(\Delta\theta) = \mathbb{E}_{(x, y) \in \mathcal{B}_{
 为严防个性风格化压垮通用事实/推理能力，叠加两层 KL 正则：
 $$\mathcal{L}_{\text{total}}(\Delta\theta) = \mathcal{L}_{\text{SDPO}}(\Delta\theta) + \beta_{\text{kl}} \cdot \mathcal{L}_{\text{KL}}^{\text{Top-}K}\!\big(\pi_\theta(\cdot \mid x, y_{<k}) \,\|\, \pi_{\theta_0}(\cdot \mid x, y_{<k})\big) + \beta_{\text{anc}} \cdot \mathbb{E}_{x_{\text{anc}} \sim \mathcal{D}_{\text{anc}}} \!\Big[\mathcal{L}_{\text{KL}}^{\text{Top-}K}\!\big(\pi_\theta(\cdot \mid x_{\text{anc}}) \,\|\, \pi_{\theta_0}(\cdot \mid x_{\text{anc}})\big)\Big]$$
 * **锁定超参**：$\beta_{\text{kl}} = 0.015$，$\beta_{\text{anc}} = 0.03$；每步从 `data/UltraFeedback_ultrachat.json` 随机抽取 1 条通用指令作为锚定样本 $x_{\text{anc}}$（与主评测集零重叠），仅施加对冻结基座 $\pi_{\theta_0}$ 的 KL 约束，不施加风格蒸馏。
-* **优化调度**：`AdamW`（`lr = 3e-5`，线性 Warmup 10 步 + 余弦衰减至 `0.2 × lr`，`weight_decay = 0.01`，`grad_clip = 1.0`），每轮执行 `steps_per_round = 2`（含当前样本 + `replay_k = 3` 历史回放）。
+* **优化调度**：`AdamW`（`lr = 5e-5`，线性 Warmup 10 步 + 余弦衰减至 `0.2 × lr`，`weight_decay = 0.01`，`grad_clip = 1.0`），每轮执行 `steps_per_round = 3`（含当前样本 + `replay_k = 3` 历史回放）；混合支撑默认采用 `0.7` 教师轨迹 + `0.3` 学生轨迹权重及 `jsd_scale = 2.0`（2026-12-12 V2 校准）。
 
 ### 4.4 无损零提示合并部署（`merge_lora_fp32`）
 训练结束后，利用 `W_fp32 = W_base.float() + (alpha / r) * (B.float() @ A.float())` 在 `float32` 精度精确累加后再转回 `bfloat16`（消除直接 `bf16` 原地加法导致的微更新 ULP 量化丢失）。推理期输入仅含裸任务查询 $x$，**不携带任何偏好文本记忆 $P_u^*$**，与 `Base Zero-Shot` 保持完全一致的 Prompt Token 长度与单次前向解码延迟。
@@ -196,7 +202,7 @@ PLLM-TTA/Pref-SDPO/
 
 ### 核心模块接口契约（最小输入/输出约定）
 1. `templates.align_response(tokenizer, model_family, user_text, response, include_eos=True) -> dict`：返回 `prompt_ids`, `full_ids`, `response_ids`, `logit_start`, `logit_end`，保证任何模型家族都不会触发 `<|im_end|>` 硬编码报错。
-2. `memory.PreferenceMemory`（通过 `memory_backend ∈ {"evidence_dual_store", "anti_drift_m3_shift", "legacy_dual_store", "legacy_m3_shift"}` 工厂实例化；M0 裁决后锁定默认后端）：
+2. `memory.PreferenceMemory`（通过 `memory_backend ∈ {"evidence_dual_store", "anti_drift_m3_shift", "legacy_dual_store", "legacy_m3_shift"}` 工厂实例化；**Stage M0 已正式锁定默认后端 `"evidence_dual_store"`**）：
    - `ingest_feedback(round_idx, query, feedback, *, feedback_type, model, tokenizer, embedder) -> dict`：`feedback_type in {"critique", "edit_pair"}`，自动路由至去话题抽取/改写模板，返回新增/合并/晋升/替换/重置事件字典；
    - `build_compiler_context() -> dict`：输出供编译器消费的结构化规则列表、核心维度向量与行为证据短语。
 3. `compiler.DistillabilityCompiler.compile(model, tokenizer, embedder, memory, probe_buffer) -> CompiledRubricResult`：返回 `rubric_text`（$P_u^*$）、`distillability_score`、三维探针明细 `(m_adv, m_ent, m_ctrl)` 及是否触发了诊断重写 `did_rewrite`。

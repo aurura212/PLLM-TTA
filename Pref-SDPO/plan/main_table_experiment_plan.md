@@ -57,7 +57,7 @@
     2. `concise`（单维反先验早停偏好）
     3. `2D-Conflict`：分别运行 `creative_concise`（风格 × 篇幅互斥冲突）与 `formal_concise`（正交复合约束）两个独立流，主表汇报两者的宏平均，单流明细分别存档。
   * **严格独立抽样与零泄漏协议**：
-    * 对每个 `seed ∈ {42, 123, 456}`，从 `helpsteer2_train_queries.json`（8,669 题）中各自独立抽取 **100 道在线训练题**，统一在官方 `helpsteer2_val_queries.json`（**447 道**严格未见验证题）上评测；
+    * 对每个 `seed ∈ {42, 123, 456}`，从 `helpsteer2_train_queries.json`（8,669 题）中各自独立抽取 **50 道在线训练题**（与 `PRELUDE` 40/50 轮交互规模对齐，2026-12-12 V2 修订），统一在官方 `helpsteer2_val_queries.json`（**447 道**严格未见验证题）上评测；
     * 学生输入仅包含裸 `question`（严禁出现目标属性提示），统一 `apply_chat_template`（`Qwen3-8B` 强制 `enable_thinking=False`），训练与评测统一设 `max_new_tokens=256`。
 
 ---
@@ -72,14 +72,14 @@
 | `Llama-3.1-8B-Instruct` | `bfloat16`，单卡 H100 80GB | 识别 `<|eot_id|>` 作为唯一 EOS | 跨家族验证，严禁硬编码 `<|im_end|>` |
 
 ### 2. 7 个对比臂（6 Representative Baselines + `Ours`）预算与机制锁定表
-所有参数方法统一注入相同的 LoRA 规格（全层 `q/k/v/o/gate/up/down_proj`, `r=8, alpha=16.0, dropout=0.05`）、`lr=3e-5`、`steps_per_round=2`、`replay_k=3`、推理前统一 `merge_lora_fp32`；在等交互轮数下对比（`PRELUDE` 40/50 轮，`HelpSteer2` 100 轮）：
+所有参数方法统一注入相同的 LoRA 规格（全层 `q/k/v/o/gate/up/down_proj`, `r=8, alpha=16.0, dropout=0.05`）、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、推理前统一 `merge_lora_fp32`；在等交互轮数下对比（`PRELUDE` 40/50 轮，`HelpSteer2` 50 轮）：
 * **训练期 Anchor KL 正则池**（非评测基准）：所有在线 KL 正则方法均统一从 `PLLM-TTA/data/UltraFeedback_ultrachat.json`（3,845 条，与 `PRELUDE` 及 `HelpSteer2` 零重叠）中每步抽取 1 条通用问题执行 Anchor KL 回放，以防 LoRA 偏离基座通用能力。
 
 | 方法名 | 推理携带记忆 | `PRELUDE` 交互反馈与更新逻辑 | `HelpSteer2` 交互反馈与更新逻辑 | 核心对比角色 |
 |---|:---:|---|---|---|
 | `Base` | `✗` | 0 训练，裸问题零样本生成 | 0 训练，裸问题零样本生成 | 基座下界 |
 | `Online-ICL` ($P_u^*$) | `✓` | 推理时将与 `Ours` 完全一致的终态编译记忆 $P_u^*$ 拼入系统提示，不更新 LoRA | 同左 | **核心强无训练对照**（剥离参数内化 vs. 纯记忆收益） |
-| `Online-DPO` | `✗` | 在线采样 2 条回复由模拟器判定偏好的二选一（`0/1`）+ 长度归一化 DPO（`beta=2.0`）+ KL 锚定 | 100 轮 A/B 选择（0 批评）+ 长度归一化 DPO + KL 锚定 | **标量偏好优化派**（含直接构造 A/B 选择） |
+| `Online-DPO` | `✗` | 在线采样 2 条回复由模拟器判定偏好的二选一（`0/1`）+ 长度归一化 DPO（`beta=2.0`）+ KL 锚定 | 50 轮 A/B 选择（0 批评）+ 长度归一化 DPO + KL 锚定 | **标量偏好优化派**（含直接构造 A/B 选择） |
 | `Teacher-SFT` | `✗` | 复用与 `Ours` 完全一致的编译记忆 $P_u^*$，由冻结自教师采样回答做标准 SFT 训 LoRA | 同左 | **离线硬标签模仿派**（隔离软分布自蒸馏 vs. 硬 SFT） |
 | `HypReflect` | `✓` | 复现反思窗口假设记忆（`1–5` 置信度加权规则集），按原论文协议**同时喂给教师与学生**做 Reverse-KL 蒸馏 | 同左（每轮更新局部假设并周期反思，推理保留假设提示） | **2026 连续假设自蒸馏派**（`2609.00251`） |
 | `GRASP-RTV` | `✗` | 用开环总结记忆（无闭环可教性探针与诊断重写）+ 原版 **RTV 过滤**（仅当冻结教师单次生成满足目标偏好时保留样本）+ 在线 Forward-KL 自蒸馏 | 同左（RTV 由本地冻结裁判或规则覆盖度过滤，不做学生轨迹探针） | **2026 准则自蒸馏 SOTA**（`2609.35262`） |

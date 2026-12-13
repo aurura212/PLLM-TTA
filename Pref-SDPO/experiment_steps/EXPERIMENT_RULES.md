@@ -72,7 +72,7 @@
    - 主表所有实验固定使用三独立随机种子 `seed ∈ {42, 123, 456}`。
    - `Qwen3-8B` 对话模板**必须强制设置 `enable_thinking=False`**，并断言输出无 `<think>` 泄漏。
    - `Llama-3.1-8B-Instruct` 必须动态基于 `tokenizer.eos_token_id` 识别 `<|eot_id|>`（无尾随 `\n`），严禁硬编码 `<|im_end|>`。
-   - 所有参数化方法保持公平统一预算（全层 `q/k/v/o/gate/up/down_proj` LoRA `r=8, alpha=16.0, dropout=0.05`、`lr=3e-5`、`steps_per_round=2`、`replay_k=3`、推理前 `merge_lora_fp32`）。
+   - 所有参数化方法保持公平统一预算（全层 `q/k/v/o/gate/up/down_proj` LoRA `r=8, alpha=16.0, dropout=0.05`、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、推理前 `merge_lora_fp32`）。
 4. **API 缓存与断点续跑纪律**：
    - 外部 API 调用必须按 `(model, prompt_hash)` 写入本地 JSON 缓存；
    - 在线训练每 10 轮落盘完整断点状态并支持 `--resume` 幂等恢复；
@@ -86,8 +86,35 @@
 
 | 阶段 | 实验步文件夹 | 目标概要 | 当前状态 |
 |---|---|---|---|
-| **Stage M0** | [`Stage_M0_infra_and_smoke/`](Stage_M0_infra_and_smoke/01_instruction.md) | 基础设施模块实现、CPU 单测、0-API 记忆架构二选一裁决（选项 A vs 选项 B）、三基座 5 轮 0-API 冒烟与 `merge_lora_fp32` 校验 | **指令已就绪 / 待执行** |
-| **Stage M1** | `Stage_M1_qwen2_7b_main/` | 主参考基座 `Qwen2-7B-Instruct` 全表（7 方法 × 6 子流 × 3 seeds） | 待 M0 验收后创建 |
+| **Stage M0** | [`Stage_M0_infra_and_smoke/`](Stage_M0_infra_and_smoke/01_instruction.md) | 基础设施模块实现、CPU 单测、0-API 记忆架构二选一裁决（选项 A vs 选项 B）、三基座 5 轮 0-API 冒烟与 `merge_lora_fp32` 校验 | **已完成（G1–G7 全项 PASS，锁定 `evidence_dual_store`，见 [`03_conclusion.md`](Stage_M0_infra_and_smoke/03_conclusion.md)）** |
+| **Stage M1** | [`Stage_M1_qwen2_7b_main/`](Stage_M1_qwen2_7b_main/01_instruction.md) | 主参考基座 `Qwen2-7B-Instruct` 全表（7 方法 × 6 子流 × 3 seeds） | **指令已就绪 / 待执行** |
 | **Stage M2** | `Stage_M2_qwen3_8b_main/` | 跨代基座 `Qwen3-8B` (`enable_thinking=False`) 全表 | 待 M1 验收后创建 |
 | **Stage M3** | `Stage_M3_llama31_8b_main/` | 跨家族基座 `Llama-3.1-8B-Instruct` 全表 | 待 M2 验收后创建 |
 | **Stage M4** | `Stage_M4_bench_stats_and_table1/` | 统一延迟/Token 测速、2D 盲评胜率、Bootstrap 95% CI 与 Table 1 封表 | 待 M3 验收后创建 |
+
+---
+
+## 五、常见中断故障排查与防中断工程规范
+
+### 5.1 常见中断类 Bug 与标准解决方案
+
+| 类别 | 典型中断现象与根因 | 标准解决方法（强制执行） |
+|---|---|---|
+| **GPU 显存溢出** | 单卡双 worker 并发在长文本（如 PRELUDE）前向/反向阶段叠加峰值导致 `CUDA OOM` | 开启 `--gradient_checkpointing`（`use_reentrant=False` + `enable_input_require_grads()`）；导出 `PREF_SDPO_GPU_LOCK` 通过 `GpuSlot` 互斥 GPU 计算阶段并在交接时 `empty_cache()`；设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`；长文评测 `--eval_batch_size` 收紧至 `16` |
+| **集群 GPU Guard 强杀** | 单 7B 进程显存低于 50% 阈值，或同步等外网 API 期间 GPU 利用率长期为 0 | 采用**单卡双 worker 常驻 + `GpuSlot` 交替执行**（维持 >50% 显存占用与持续计算利用率）；纯 API 打分（如 `--score_only`）严格剥离至 CPU/登录节点执行 |
+| **Slurm 墙钟超时** | 逐条 `batch=1` 推理或单作业单元过多触发 `TIMEOUT` | 推理/探针前向尽量改用批处理（左填充生成 / 右填充前向）；每 10 轮及每个单元落盘完整状态，启动脚本校验 `train_summary.json` 实现幂等跳过与 `--resume` |
+| **计算节点代理缺失** | 计算节点无法直连外网，`TPOP2_HTTPS_PROXY` 未注入导致 `proxy=off` + `Connection refused` | GPU 脚本统一在 `source scripts/env_api.sh` 前从 `scripts/.api_proxy_token` 自动注入 `TPOP2_HTTPS_PROXY`（严禁打印密钥），并在 `SLURM_JOB_ID` 非空时校验代理非空；客户端使用 `DefaultHttpxClient(..., trust_env=False)`；提交前检查 `api_proxy.py` 在线 |
+| **API 限流与空/异常回包** | 网络抖动、上游限流或 `max_tokens` 过小（如 `64`）导致返回空文本或不可解析输出 | 内置指数退避重试（`max_retries=4`）与内容哈希原子共享磁盘缓存；推理型裁判留足 `max_tokens`（`1024`）；区分合法 `No` 与格式异常，训练启用 `--require_valid_feedback` 拒绝缓存异常回包 |
+| **JSONL Unicode 断行** | 原始文本含 `\u2028` 等 Unicode 行分隔符，使 `str.splitlines()` 切碎 JSON 行 | 解析 JSONL 一律按物理换行逐行迭代（`for line in handle:`），禁止使用 `str.splitlines()` |
+| **多基座模板与 EOS 不匹配** | `Llama-3.1` 尾随 `<|eot_id|>` 无 `\n`、`Qwen3` 默认 `<think>` 泄漏或 `pad_token_id=None` | 统一通过 `templates.py` 动态识别 `model_family`、补齐 `pad_token_id`、`Qwen3` 强制 `enable_thinking=False` + 泄漏断言，并以 CPU 单测锁定对齐 |
+| **线程爆炸 `RLIMIT_NPROC`** | PyTorch/NumPy/OpenBLAS 默认按物理核数开线程触发登录节点或容器进程数上限 | 所有命令与脚本固定导出 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false` |
+| **并发写坏与旧产物污染** | 多进程并发写缓存；或切换实验协议（如 V1 → V2）未归档旧目录导致 `--resume` 误跳/串轮 | 共享缓存采用单请求独立文件 + `.tmp` 原子 `replace`；`--resume` 按 `last_completed_round` 去重截断 `interactions.jsonl`；切换协议前必须先 `mv` 归档旧产物 |
+| **环境与离线权重不匹配** | `tpop` 与 `verl` 环境依赖不同、Python 3.10 f-string 反斜杠报错、计算节点无网拉 HF | 统一 `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` 与本地权重路径；核心包避免非标三方依赖；每次改脚本跑 `bash -n`，改代码跑 `verl/bin/pytest Pref-SDPO/tests -v` |
+
+### 5.2 实验提交前 60 秒自检清单（Pre-Submission Checklist）
+
+- [ ] **代码与脚本回归**：改过脚本已通过 `bash -n`，改过 `pref_sdpo/` 已在 `verl` 环境下通过全量纯 CPU `pytest`（`0 failed`）。
+- [ ] **代理存活与自动注入**：登录节点 `pgrep -af api_proxy.py` 在线；Slurm 脚本会在计算节点自动注入且校验 `TPOP2_HTTPS_PROXY` 非空（不打印任何密钥/Token）。
+- [ ] **防 OOM 与防 Guard 保护**：双 worker 并发已配置 `PREF_SDPO_GPU_LOCK`（`GpuSlot`）；长文任务已启用 `--gradient_checkpointing` 且收紧 `--eval_batch_size`；设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。
+- [ ] **目录洁净与断点安全**：若更改了训练轮数或超参版本，旧产物已完整归档至 `_archive_*`，避免 `--resume` 误读旧状态；已确认保留的基线（如 `base`）完整可用。
+- [ ] **离线、线程与 GPU/CPU 解耦**：脚本已导出 `HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1` 及 `OPENBLAS/OMP/MKL_NUM_THREADS=1`；纯 API 评测均通过 `--gen_only` + CPU `--score_only` 分离执行。

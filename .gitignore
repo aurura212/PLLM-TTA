@@ -15,7 +15,7 @@ dist/
 build/
 
 # Experiment outputs stay on disk but are not versioned
-outputs/
+outputs
 
 # Caches and ephemeral run noise
 **/api_cache/

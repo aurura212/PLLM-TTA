@@ -8,13 +8,14 @@ from typing import Any, Sequence
 import torch
 
 from pref_sdpo.lora import disable_lora
+from pref_sdpo.repro import attention
 from pref_sdpo.losses import (
     normalized_dpo_loss,
     sequence_mean_logprob,
     sft_cross_entropy_loss,
     topk_forward_kl,
     topk_kl_anchor,
-    topk_mixture_jsd,
+    distillation_jsd,
     topk_reverse_kl,
 )
 from pref_sdpo.memory import local_frozen_chat
@@ -26,6 +27,16 @@ ALL_METHODS = (
     "online_dpo",
     "teacher_sft",
     "hyp_reflect",
+    "grasp_rtv",
+    "pref_sdpo",
+)
+
+# Paper Table 1 excludes hyp_reflect (no official open-source code available)
+TABLE1_METHODS = (
+    "base",
+    "online_icl",
+    "online_dpo",
+    "teacher_sft",
     "grasp_rtv",
     "pref_sdpo",
 )
@@ -149,15 +160,60 @@ def open_loop_summarize(
     return "\n".join(f"- {c[:120]}" for c in recent[-3:])
 
 
-def grasp_rtv_filter(teacher_text: str, guideline: str) -> bool:
-    """Original passive RTV filter: check whether teacher's single response satisfies key constraints."""
-    txt = str(teacher_text or "").strip()
-    if not txt:
-        return False
+def _deterministic_rtv_fallback(txt: str, guideline: str) -> bool:
     low_g = str(guideline or "").lower()
     if any(k in low_g for k in ("concise", "brief", "short", "3-4")) and len(txt.split()) > 170:
         return False
     return True
+
+
+def grasp_rtv_filter(
+    teacher_text: str,
+    guideline: str,
+    *,
+    model=None,
+    tokenizer=None,
+    model_family: str = "qwen2",
+    tau: float = 0.75,
+) -> bool:
+    """Rubric-based Teacher Validation (RTV): LLM-as-judge aspect coverage check when model is provided."""
+    txt = str(teacher_text or "").strip()
+    if not txt:
+        return False
+    clean_g = str(guideline or "").strip()
+    if not clean_g:
+        return False
+    if model is not None and tokenizer is not None:
+        aspects = [
+            re.sub(r"^\s*[-*•\d.)]+\s*", "", ln).strip()
+            for ln in clean_g.splitlines()
+            if ln.strip()
+        ][:4]
+        rubric_block = "\n".join(f"{i}. {a}" for i, a in enumerate(aspects, start=1)) if aspects else clean_g
+        n_aspects = max(len(aspects), 1)
+        verdict = local_frozen_chat(
+            model,
+            tokenizer,
+            model_family,
+            "You are a strict rubric validator. Check whether the candidate response satisfies the user preference guidelines.",
+            (
+                f"Guidelines ({n_aspects} items):\n{rubric_block}\n\n"
+                f"Candidate response:\n{txt[:1200]}\n\n"
+                f"Score how many of the guidelines are clearly satisfied in the exact format: "
+                f"SCORE: <satisfied>/{n_aspects}"
+            ),
+            max_new_tokens=32,
+        )
+        m = re.search(r"SCORE\s*:\s*(\d+)\s*/\s*(\d+)", verdict, re.IGNORECASE)
+        if m:
+            num, den = int(m.group(1)), max(int(m.group(2)), 1)
+            return (num / den) >= float(tau)
+        low_v = verdict.strip().lower()
+        if re.search(r"\b(pass|yes)\b", low_v) and not re.search(r"\b(fail|no)\b", low_v):
+            return True
+        if re.search(r"\b(fail|no)\b", low_v) and not re.search(r"\b(pass|yes)\b", low_v):
+            return False
+    return _deterministic_rtv_fallback(txt, clean_g)
 
 
 def compute_method_sample_loss(
@@ -175,8 +231,16 @@ def compute_method_sample_loss(
     confidence_weight: float = 1.0,
     teacher_support_weight: float = 0.7,
     jsd_scale: float = 2.0,
+    weighting: str = "uniform",
+    weight_seed: int = 0,
+    diagnostics: list | None = None,
+    attention_policy: str = "default",
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute per-sample training loss for Pref-SDPO and all parametric baselines."""
+    def policy(model, aligned, device):
+        with attention(attention_policy):
+            return _response_logits(model, aligned, device)
+
     zero = torch.zeros((), device=device, dtype=torch.float32)
     q = sample["query"]
     has_g = bool(guideline and guideline.strip())
@@ -193,8 +257,8 @@ def compute_method_sample_loss(
             ref_l = _response_logits(model, l_al, device)
             ref_w_mlp = sequence_mean_logprob(ref_w, w_al["response_ids"])
             ref_l_mlp = sequence_mean_logprob(ref_l, l_al["response_ids"])
-        pol_w = _response_logits(model, w_al, device)
-        pol_l = _response_logits(model, l_al, device)
+        pol_w = policy(model, w_al, device)
+        pol_l = policy(model, l_al, device)
         pol_w_mlp = sequence_mean_logprob(pol_w, w_al["response_ids"])
         pol_l_mlp = sequence_mean_logprob(pol_l, l_al["response_ids"])
         l_dpo = normalized_dpo_loss(pol_w_mlp, pol_l_mlp, ref_w_mlp, ref_l_mlp, beta=beta_dpo)
@@ -210,7 +274,7 @@ def compute_method_sample_loss(
         al = align_response(tokenizer, model_family, q, t_txt, include_eos=True)
         with disable_lora(model), torch.no_grad():
             ref_logits = _response_logits(model, al, device)
-        pol_logits = _response_logits(model, al, device)
+        pol_logits = policy(model, al, device)
         l_sft = sft_cross_entropy_loss(pol_logits, al["response_ids"])
         l_kl = topk_kl_anchor(pol_logits, ref_logits, topk=topk)
         total = l_sft + beta_kl * l_kl
@@ -222,19 +286,29 @@ def compute_method_sample_loss(
     stu_rollouts = [t for t in (sample.get("student_rollouts") or []) if t and t.strip()]
     tea_rollouts = [t for t in (sample.get("teacher_rollouts") or []) if t and t.strip()]
 
-    # HypReflect: bilateral reverse-KL with hypothesis fed to BOTH teacher and student
+    # HypReflect: bilateral reverse-KL between hypothesis-guided student and hindsight-feedback teacher
     if method == "hyp_reflect":
+        fb = re.sub(r"\s+", " ", str(sample.get("critique_comment") or "").strip())
+        if fb.lower().rstrip(".") == "accepted":
+            fb = ""
+        if not fb:
+            pos_txt = re.sub(r"\s+", " ", str(sample.get("pos_text") or "").strip())
+            if pos_txt:
+                fb = f"User revised the draft to match preferred style: {pos_txt[:240]}"
+        if not fb:
+            return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
         s_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
-        t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
+        t_guideline = f"{guideline}\n- Turn-specific user feedback to satisfy: {fb[:240]}"
+        t_prompt = teacher_user(q, guideline=t_guideline, mode="guideline_induced")
         terms: list[torch.Tensor] = []
         kl_terms: list[torch.Tensor] = []
-        for txt in (stu_rollouts + tea_rollouts)[:2]:
+        for txt in (stu_rollouts[:1] + tea_rollouts[:1]):
             s_al = align_response(tokenizer, model_family, s_prompt, txt, include_eos=True)
             t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
             with disable_lora(model), torch.no_grad():
                 ref_l = _response_logits(model, s_al, device)
                 tea_l = _response_logits(model, t_al, device)
-            pol_l = _response_logits(model, s_al, device)
+            pol_l = policy(model, s_al, device)
             terms.append(topk_reverse_kl(pol_l, tea_l, topk=topk))
             kl_terms.append(topk_kl_anchor(pol_l, ref_l, topk=topk))
         if not terms:
@@ -243,21 +317,27 @@ def compute_method_sample_loss(
         l_kl = torch.stack(kl_terms).mean()
         return l_dist + beta_kl * l_kl, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
 
-    # GRASP-RTV: open-loop + RTV filter + Forward-KL
+    # GRASP-RTV: open-loop + RTV filter on teacher + On-Policy Forward-KL on student rollout
     if method == "grasp_rtv":
-        filtered = [t for t in tea_rollouts if grasp_rtv_filter(t, guideline)]
-        if not filtered:
+        if "rtv_passed" in sample:
+            rtv_ok = bool(sample["rtv_passed"])
+        else:
+            rtv_ok = any(grasp_rtv_filter(t, guideline) for t in tea_rollouts)
+        if not rtv_ok:
+            return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
+        rollouts = stu_rollouts[:1] if stu_rollouts else tea_rollouts[:1]
+        if not rollouts:
             return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         terms = []
         kl_terms = []
-        for txt in filtered[:1]:
+        for txt in rollouts:
             s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
             t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
             with disable_lora(model), torch.no_grad():
                 ref_l = _response_logits(model, s_al, device)
                 tea_l = _response_logits(model, t_al, device)
-            pol_l = _response_logits(model, s_al, device)
+            pol_l = policy(model, s_al, device)
             terms.append(topk_forward_kl(pol_l, tea_l, topk=topk))
             kl_terms.append(topk_kl_anchor(pol_l, ref_l, topk=topk))
         l_dist = torch.stack(terms).mean()
@@ -278,8 +358,15 @@ def compute_method_sample_loss(
             with disable_lora(model), torch.no_grad():
                 ref_l = _response_logits(model, s_al, device)
                 tea_l = _response_logits(model, t_al, device)
-            pol_l = _response_logits(model, s_al, device)
-            jsd = topk_mixture_jsd(pol_l, tea_l, topk=topk)
+            pol_l = policy(model, s_al, device)
+            info = {"support": "teacher" if is_tea else "student"} if diagnostics is not None else None
+            jsd = distillation_jsd(pol_l, tea_l, ref_l, topk=topk, weighting=weighting,
+                                   seed=weight_seed + int(is_tea), diagnostics=info)
+            if info is not None:
+                with torch.no_grad():
+                    info["logprob_gain"] = float(sequence_mean_logprob(pol_l, s_al["response_ids"])
+                                                 - sequence_mean_logprob(ref_l, s_al["response_ids"]))
+                diagnostics.append(info)
             (tea_jsd if is_tea else stu_jsd).append(jsd)
             kl_terms.append(topk_kl_anchor(pol_l, ref_l, topk=topk))
 

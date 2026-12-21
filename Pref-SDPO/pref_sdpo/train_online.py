@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
 import os
 import random
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import torch
+from pref_sdpo import repro, semantics
 
 from pref_sdpo.baselines import (
     ALL_METHODS,
     compute_method_sample_loss,
+    grasp_rtv_filter,
     is_parametric_method,
     open_loop_summarize,
     update_hyp_reflect_memory,
@@ -31,13 +34,16 @@ from pref_sdpo.datasets import (
     load_prelude_split,
     normalized_edit_cost,
 )
-from pref_sdpo.gpu_slot import GpuSlot
+from pref_sdpo.gpu_slot import GpuSlot, staged_weights
+from pref_sdpo import guard_checkpoint as checkpoint
+from pref_sdpo.gpu_guard import progress, boundary, draining, home, observation_complete, require_gpu_guard
 from pref_sdpo.lora import (
     inject_lora,
     load_lora_checkpoint,
     lora_parameters,
-    save_lora_checkpoint,
+    lora_state_dict,
 )
+from pref_sdpo.replay import ReplaySupport, append_record, fingerprint, source_digest, truncate_records
 from pref_sdpo.losses import topk_kl_anchor
 from pref_sdpo.memory import DEFAULT_EMBEDDER_PATH, LocalTextEmbedder, MEMORY_BACKENDS, PreferenceMemory, create_memory
 from pref_sdpo.templates import (
@@ -93,6 +99,15 @@ class TrainConfig:
     lora_alpha: float = 16.0
     lora_dropout: float = 0.05
     gradient_checkpointing: bool = False
+    protocol: str = "legacy"
+    replay_mode: str = "historical_aligned"
+    attention_policy: str = "default"
+    semantic_guard: str = "legacy"
+    repro_audit: bool = False
+    evidence_guard: bool = False
+    weighting: str = "uniform"
+    smooth_gates: bool = False
+    dev_manifest: str | None = None
 
 
 def _enable_gradient_checkpointing(model) -> bool:
@@ -197,6 +212,7 @@ def _compute_anchor_kl(
     device: torch.device,
     *,
     max_new_tokens: int = 96,
+    attention_policy: str = "default",
 ) -> torch.Tensor:
     from pref_sdpo.lora import disable_lora
 
@@ -216,23 +232,49 @@ def _compute_anchor_kl(
     ids = torch.tensor([al["full_ids"]], dtype=torch.long, device=device)
     with disable_lora(model), torch.no_grad():
         ref_logits = model(input_ids=ids, use_cache=False).logits[0, al["logit_start"] : al["logit_end"]]
-    pol_logits = model(input_ids=ids, use_cache=False).logits[0, al["logit_start"] : al["logit_end"]]
+    with repro.attention(attention_policy):
+        pol_logits = model(input_ids=ids, use_cache=False).logits[0, al["logit_start"] : al["logit_end"]]
     return topk_kl_anchor(pol_logits, ref_logits, topk=100)
+
+
+def _rubric_hash(text: str) -> str:
+    clean = str(text or "").strip()
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12] if clean else ""
+
+
+def _encode_py_rng_state(state: tuple[Any, ...]) -> list[Any]:
+    return [int(state[0]), [int(x) for x in state[1]], state[2]]
+
+
+def _decode_py_rng_state(raw: Sequence[Any]) -> tuple[int, tuple[int, ...], Any]:
+    return (int(raw[0]), tuple(int(x) for x in raw[1]), raw[2])
+
+
+def _consolidation_freeze_round(max_rounds: int) -> int:
+    if max_rounds <= 10:
+        return max_rounds
+    return max_rounds - max(8, max_rounds // 5)
 
 
 def _should_compile_round(round_idx: int, max_rounds: int, mem: PreferenceMemory, obs: dict[str, Any] | None) -> bool:
     if obs and obs.get("shift_detected"):
         return True
-    if mem.ltm_dirty:
-        return True
     if max_rounds <= 10:
+        if mem.ltm_dirty:
+            return True
         # Short smoke runs trigger at round min(3, max_rounds) and final round
         return round_idx in {min(3, max_rounds), max_rounds} and (mem.pending_count > 0 or bool(mem.all_comments))
-    if round_idx in {4, 8, 14, 22, 35, 50, 65, 80, 100} and mem.pending_count > 0:
+    # Cold-start: compile as soon as evidence arrives if no rubric exists yet
+    if not (mem.current_rubric or "").strip() and (mem.ltm_dirty or mem.pending_count > 0):
         return True
-    if round_idx == max_rounds and (mem.pending_count > 0 or not mem.current_rubric):
+    # Freeze periodic/LTM-dirty recompiles during the final consolidation window so parametric LoRA gets enough distillation steps
+    freeze_round = _consolidation_freeze_round(max_rounds)
+    if round_idx > freeze_round:
+        return False
+    if mem.ltm_dirty:
         return True
-    return False
+    milestones = {4, 8, 14, 22, 32, 40, 50, 65, 80, freeze_round}
+    return round_idx in milestones and mem.pending_count > 0
 
 
 def _dedup_jsonl_up_to(path: Path, max_round: int) -> None:
@@ -307,12 +349,21 @@ def _load_roundwise_rubrics(directory: Path, rounds: int, final_rubric: str) -> 
 
 
 def run(cfg: TrainConfig) -> dict[str, Any]:
-    with GpuSlot(cfg.device) as gpu_slot:
-        return _run(cfg, gpu_slot)
+    if cfg.method!="base" and not (cfg.method=="online_icl" and cfg.reuse_profile_from):
+        require_gpu_guard(cfg.device,backbone=cfg.backbone,dataset=cfg.dataset)
+    boundary()
+    progress(task=os.getenv("PREF_GUARD_TASK"), output=str(Path(cfg.output_dir).resolve()),
+             dataset=cfg.dataset, method=cfg.method, seed=cfg.seed, phase="input")
+    return _run(cfg, GpuSlot(cfg.device))
 
 
 def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
     t0 = time.time()
+    if cfg.semantic_guard == "strict":
+        if (cfg.protocol != "v4" or cfg.method != "pref_sdpo"
+                or cfg.memory_backend != "evidence_dual_store" or cfg.dataset not in HELPSTEER2_DATASETS):
+            raise ValueError("Strict M0f is restricted to V4 HS2 Pref-SDPO")
+        cfg.evidence_guard = True
     if cfg.method not in ALL_METHODS:
         raise ValueError(f"Unknown method={cfg.method!r}; expected {ALL_METHODS}")
     if cfg.memory_backend not in MEMORY_BACKENDS:
@@ -351,6 +402,21 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
     else:
         raise ValueError(f"Unknown dataset={cfg.dataset!r}")
 
+    v4 = cfg.protocol == "v4"
+    if cfg.dev_manifest:
+        from pref_sdpo.v4_audit import load_dev
+        exclude_qs.extend(x["query"] for x in load_dev(cfg.dev_manifest, cfg.dataset))
+    source_rows = []
+    scope = [cfg.backbone, cfg.dtype, cfg.max_new_tokens, DEFAULT_SYSTEM_PROMPT, source_digest()] if v4 else []
+    if v4:
+        scope.extend([cfg.attention_policy, cfg.semantic_guard])
+    identity = fingerprint([scope, {k:v for k,v in asdict(cfg).items() if k != "resume"},
+                            train_items, exclude_qs])
+    if v4 and cfg.method in ("teacher_sft", "online_icl") and not reusing_profile:
+        raise ValueError("V4 requires aligned profile")
+    if v4 and cfg.method == "teacher_sft" and not cfg.align_reused_profile:
+        raise ValueError("V4 SFT requires a round-wise profile")
+
     # Fast zero-GPU paths for 'base' and reused 'online_icl'
     if cfg.method == "base":
         model_family = infer_model_family(cfg.backbone)
@@ -363,6 +429,8 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
             "memory_backend": cfg.memory_backend,
             "seed": cfg.seed,
             "rounds_completed": 0,
+            "total_optimizer_steps": 0, "planned_optimizer_steps": 0, "scheduler_steps": 0,
+            "skipped_optimizer_steps": 0, "run_fingerprint": identity,
             "uses_memory_prompt": uses_memory_prompt(cfg.method),
             "final_rubric": "",
             "nan_count": 0,
@@ -399,6 +467,12 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
             if reused_rounds != len(train_items):
                 raise ValueError("Reused profile must cover exactly the Teacher-SFT training rounds")
             reused_schedule = _load_roundwise_rubrics(reused_dir, reused_rounds, reused_rubric)
+            if v4:
+                with (reused_dir / "interactions.jsonl").open() as f:
+                    source_rows = [json.loads(line) for line in f]
+                if [r["active_rubric"] for r in source_rows] != reused_schedule:
+                    raise ValueError("Source interactions differ from compilation history")
+                identity = fingerprint([identity, source_rows, (reused_dir / "replay_audit.jsonl").read_bytes().hex()])
 
     if cfg.method == "online_icl" and reusing_profile:
         model_family = infer_model_family(cfg.backbone)
@@ -411,6 +485,8 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
             "memory_backend": cfg.memory_backend,
             "seed": cfg.seed,
             "rounds_completed": min(len(train_items), reused_rounds) if reused_rounds else len(train_items),
+            "total_optimizer_steps": 0, "planned_optimizer_steps": 0, "scheduler_steps": 0,
+            "skipped_optimizer_steps": 0, "run_fingerprint": identity,
             "uses_memory_prompt": uses_memory_prompt(cfg.method),
             "final_rubric": reused_rubric,
             "reused_from": str(reused_dir),
@@ -434,8 +510,27 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
 
     anchor_pool = load_anchor_pool(exclude_queries=exclude_qs)
 
+    weight_path = staged_weights(cfg.backbone)
+    with gpu_slot:
+        return _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user,
+                      is_prelude, v4, source_rows, scope, identity, reusing_profile,
+                      reused_rubric, reused_schedule, reused_dir, anchor_pool, weight_path)
+
+
+def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_prelude,
+           v4, source_rows, scope, identity, reusing_profile, reused_rubric,
+           reused_schedule, reused_dir, anchor_pool, weight_path):
+    require_gpu_guard(cfg.device, locked=True)
+    # Seed RNGs deterministically BEFORE LoRA injection / model setup
+    if v4:
+        repro.seed(cfg.seed)
+    rng = random.Random(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if torch.device(cfg.device).type=="cuda" and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(cfg.seed)
+
     # Load model, LoRA (if parametric), embedder, compiler, and user simulator
-    tokenizer, model, model_family = load_backbone(cfg.backbone, device=cfg.device, dtype=cfg.dtype)
+    tokenizer, model, model_family = load_backbone(weight_path, device=cfg.device, dtype=cfg.dtype)
     device = next(model.parameters()).device
     parametric = is_parametric_method(cfg.method)
     if parametric:
@@ -455,7 +550,8 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
 
     need_embedder = (cfg.method in ("pref_sdpo", "online_icl", "teacher_sft")) and not reusing_profile
     embedder = LocalTextEmbedder(cfg.embedder_path, device=cfg.device) if need_embedder else None
-    compiler = DistillabilityCompiler() if need_embedder else None
+    compiler = DistillabilityCompiler(probe_tokens=cfg.max_new_tokens if v4 else 160,
+                                     smooth_gates=cfg.smooth_gates) if need_embedder else None
 
     sim_mode = "offline_mock" if cfg.offline_mock_sim else "openai_compat"
     sim_model = "offline_mock" if cfg.offline_mock_sim else cfg.sim_model
@@ -468,10 +564,8 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
     )
 
     # Initial state
-    rng = random.Random(cfg.seed)
-    torch.manual_seed(cfg.seed)
     memory = create_memory(
-        cfg.memory_backend,
+        cfg.memory_backend, evidence_guard=cfg.evidence_guard, strict_semantics=cfg.semantic_guard == "strict",
         ltm_promote_count=2 if (is_prelude or len(train_items) <= 10) else 3,
     )
     pool: list[dict[str, Any]] = []
@@ -489,9 +583,21 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
     interactions_path = out_dir / "interactions.jsonl"
     compile_history_path = out_dir / "compile_history.jsonl"
 
-    if cfg.resume and resume_state_path.is_file():
+    actual_steps = 0
+    resume = cfg.resume and resume_state_path.is_file()
+    if resume:
         state = json.loads(resume_state_path.read_text(encoding="utf-8"))
+        saved = checkpoint.verify(ckpt_dir, state)
         last_completed_round = int(state.get("last_completed_round", 0))
+        if v4 and (state.get("run_fingerprint") != identity or not state.get("python_rng_state")):
+            raise ValueError("V4 resume protocol, data or code mismatch")
+        if v4 and not {"memory", "pool", "previous_probe", "current_rubric", "compile_history"} <= state.keys():
+            raise ValueError("Incomplete V4 training state")
+        if compiler:
+            compiler.previous_probe = state.get("previous_probe", {})
+        if v4:
+            for key in ("external_api_calls", "cache_hits", "parse_failures"):
+                setattr(sim_client, key, state[key])
         current_rubric = str(state.get("current_rubric", ""))
         confidence_weight = float(state.get("confidence_weight", 1.0))
         pool = list(state.get("pool", []))
@@ -504,14 +610,37 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         if state.get("memory"):
             memory = PreferenceMemory.from_dict(state["memory"])
         if parametric and optimizer is not None and scheduler is not None:
-            ckpt_pt = Path(state["ckpt_path"])
+            ckpt_pt = saved / Path(state["ckpt_path"]).name
+            if v4 and not ckpt_pt.is_file():
+                raise ValueError("Missing LoRA checkpoint")
             if ckpt_pt.is_file():
                 load_lora_checkpoint(model, ckpt_pt)
-            opt_pt = ckpt_dir / "optimizer_state.pt"
+            opt_pt = saved / "optimizer_state.pt"
+            if v4 and not opt_pt.is_file():
+                raise ValueError("Missing optimizer checkpoint")
             if opt_pt.is_file():
                 opt_payload = torch.load(opt_pt, map_location="cpu", weights_only=False)
                 optimizer.load_state_dict(opt_payload["optimizer"])
                 scheduler.load_state_dict(opt_payload["scheduler"])
+                actual_steps = scheduler.last_epoch
+                if v4 and (actual_steps != state["actual_steps"] or opt_payload["round"] != last_completed_round):
+                    raise ValueError("Incomplete optimizer checkpoint")
+        if state.get("python_rng_state"):
+            rng.setstate(_decode_py_rng_state(state["python_rng_state"]))
+        rng_pt = saved / "rng_state.pt"
+        if v4 and not rng_pt.is_file():
+            raise ValueError("Missing RNG checkpoint")
+        if rng_pt.is_file():
+            rng_payload = torch.load(rng_pt, map_location="cpu", weights_only=False)
+            if v4 and (rng_payload["round"] != last_completed_round or rng_payload.get("torch") is None
+                       or (device.type == "cuda" and rng_payload.get("cuda") is None)):
+                raise ValueError("Incomplete RNG checkpoint")
+            if v4:
+                repro.restore(rng_payload["global_rng"])
+            if rng_payload.get("torch") is not None:
+                torch.set_rng_state(rng_payload["torch"])
+            if torch.cuda.is_available() and device.type == "cuda" and rng_payload.get("cuda") is not None:
+                torch.cuda.set_rng_state(rng_payload["cuda"], device=device)
         _dedup_jsonl_up_to(interactions_path, last_completed_round)
         _dedup_jsonl_up_to(compile_history_path, last_completed_round)
         print(f"[train_online] Resumed from round {last_completed_round}", flush=True)
@@ -519,10 +648,45 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         interactions_path.write_text("", encoding="utf-8")
         compile_history_path.write_text("", encoding="utf-8")
 
+    support = None
+    if v4:
+        for name in ("replay_audit", "teacher_support", "evidence_audit", "step_metrics", "semantic_audit", "trace"):
+            truncate_records(out_dir / (name + ".jsonl"), last_completed_round)
+        if cfg.method in ("pref_sdpo", "teacher_sft"):
+            def refresh(query, rubric):
+                from pref_sdpo.lora import disable_lora
+                with disable_lora(model):
+                    texts, leaks = _generate_one(model, tokenizer, model_family,
+                        teacher_user(query, guideline=rubric), max_new_tokens=cfg.max_new_tokens)
+                if leaks:
+                    raise ValueError("Teacher thinking leak")
+                return texts, sum(len(tokenizer.encode(t, add_special_tokens=False)) for t in texts)
+            support = ReplaySupport(out_dir, scope, cfg.replay_mode, refresh, reused_dir)
+
+    trace = None
+    # Only isolated M0d/M0e jobs use shared generation. The first
+    # student after model load/resume remains exclusive.
+    if (gpu_slot.enabled and home() and cfg.offline_mock_sim
+            and cfg.method == "pref_sdpo" and not is_prelude
+            and cfg.backbone == "qwen2_7b" and cfg.max_new_tokens == 256):
+        from pref_sdpo.gpu_guard import read
+        profile = read(home() / "config.json")["config"]["profile"]
+        gpu_slot.concurrent = profile == "m0d"
+        if profile == "m0e":
+            from pref_sdpo.diagnosis import Trace
+            gpu_slot.concurrent = os.environ["PREF_DIAG_ARM"] == "T2"
+            trace = Trace(out_dir, model, device)
+
+        if profile in ("m0fb", "m0fc"):
+            gpu_slot.concurrent = os.environ["PREF_DIAG_ARM"] in ("N2", "N2R", "N3", "N3R", "C")
+    if cfg.repro_audit:
+        from pref_sdpo.diagnosis import Trace
+        trace = Trace(out_dir, model, device)
     # Online training loop
     for idx, item in enumerate(train_items, start=1):
         if idx <= last_completed_round:
             continue
+        require_gpu_guard(cfg.device, locked=True, backbone=cfg.backbone, dataset=cfg.dataset)
         if reused_schedule is not None:
             current_rubric = reused_schedule[idx - 1]
 
@@ -532,6 +696,7 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         else:
             stu_input = query
 
+        progress(round=idx, phase="student", timing=gpu_slot.timing())
         # 1) Student rollout(s)
         student_rollouts: list[str] = []
         win_text, lose_text, label = "", "", None
@@ -621,7 +786,7 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
                         idx,
                         query,
                         critique,
-                        feedback_type="critique",
+                        feedback_type="critique", student_answer=primary_resp,
                         model=model,
                         tokenizer=tokenizer,
                         model_family=model_family,
@@ -635,38 +800,22 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
             elif cfg.method == "grasp_rtv":
                 if feedback_text:
                     open_loop_comments.append(feedback_text)
-                if idx in {min(3, len(train_items)), len(train_items), 8, 16, 30, 50, 75, 100}:
+                freeze_r = _consolidation_freeze_round(len(train_items))
+                grasp_milestones = (
+                    {min(3, len(train_items)), len(train_items)}
+                    if len(train_items) <= 10
+                    else {3, 8, 16, 28, freeze_r}
+                )
+                if idx in grasp_milestones or (not current_rubric.strip() and 3 <= idx <= freeze_r):
                     current_rubric = open_loop_summarize(
                         open_loop_comments, model=model, tokenizer=tokenizer, model_family=model_family
                     )
-
-        # 3) Teacher support rollout (when rubric is active)
-        teacher_rollouts: list[str] = []
-        if (current_rubric.strip() or reused_schedule is not None) and cfg.method in ("pref_sdpo", "teacher_sft", "hyp_reflect", "grasp_rtv"):
-            from pref_sdpo.lora import disable_lora
-
-            generation_started = gpu_slot.phase_start()
-            teacher_prompt = teacher_user(query, guideline=current_rubric) if current_rubric.strip() else query
-            with disable_lora(model) if parametric else torch.no_grad():
-                t_outs, t_leaks = _generate_one(
-                    model,
-                    tokenizer,
-                    model_family,
-                    teacher_prompt,
-                    max_new_tokens=cfg.max_new_tokens,
-                    do_sample=False,
-                )
-            think_leaks += t_leaks
-            teacher_rollouts = t_outs
-            if cfg.method == "teacher_sft" and reusing_profile and not (teacher_rollouts and teacher_rollouts[0].strip()):
-                empty_count += 1
-            gpu_slot.finish_phase("teacher_generation_wall_sec", generation_started)
 
         sample_record = {
             "round": idx,
             "query": query,
             "student_rollouts": student_rollouts,
-            "teacher_rollouts": teacher_rollouts,
+            "teacher_rollouts": [],
             "win_text": win_text,
             "lose_text": lose_text,
             "pos_text": pos_text,
@@ -679,8 +828,16 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         if is_prelude and obs_event is not None and not obs_event.get("skipped_accept"):
             sample_record["edit_diff_extracted_pairs"] = obs_event.get("extracted_pairs", [])
 
-        # 4) Closed-loop distillability compilation for Pref-SDPO / Online-ICL / Teacher-SFT
+        if v4 and obs_event is not None:
+            append_record(out_dir / "evidence_audit.jsonl", dict(round=idx,
+                          candidates=obs_event.get("evidence_audit", []), promoted=obs_event.get("promoted", [])))
+            if compiler and obs_event.get("shift_detected"):
+                compiler.previous_probe = {}
+        # 3) Closed-loop distillability compilation BEFORE teacher rollout so teacher uses the active rubric
+        compiled_now = False
         if compiler is not None and _should_compile_round(idx, len(train_items), memory, obs_event):
+            compiled_now = True
+            progress(phase="compiler")
             comp_res = compiler.compile(
                 model,
                 tokenizer,
@@ -704,97 +861,197 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
                 "m_ctrl": comp_res.m_ctrl,
                 "c_sem_min": comp_res.c_sem_min,
                 "did_rewrite": comp_res.did_rewrite,
+                "used_fallback": comp_res.used_fallback,
                 "passed_gates": comp_res.passed_gates,
+                "failed_gates": list(comp_res.failed_gates),
                 "confidence_weight": comp_res.confidence_weight,
+                "gate_audit": compiler.last_gate,
             }
             compile_history.append(c_rec)
             with compile_history_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(c_rec, ensure_ascii=False) + "\n")
 
-            # Refresh teacher rollout if rubric just compiled and none existed
-            if not teacher_rollouts and current_rubric.strip() and cfg.method in ("pref_sdpo", "teacher_sft"):
-                from pref_sdpo.lora import disable_lora
+        if cfg.repro_audit:
+            sample_record["input_digest"] = fingerprint([query, stu_input, current_rubric])
+        if cfg.semantic_guard == "strict":
+            sources = semantics.active(memory.semantic_sources)
+            audit = list((obs_event or {}).get("semantic_audit", []))
+            if compiled_now:
+                audit.extend(compiler.semantic_audit)
+            ok, deferred = semantics.finalize(
+                sample_record, sources, compiled_now, compile_history, memory.current_rubric, audit
+            )
+            append_record(out_dir / "semantic_audit.jsonl", dict(round=idx, audit=audit,
+                          evidence=sources, rubric=current_rubric, accepted=ok, deferred=deferred))
+            if not (ok or deferred):
+                raise ValueError(f"No valid evidence-bound rubric at round {idx}")
+        progress(phase="teacher")
+        # 4) Teacher support rollout (generated strictly from this round's final active_rubric)
+        teacher_rollouts: list[str] = []
+        if source_rows:
+            source_row = source_rows[idx - 1]
+            if source_row["query"] != query or source_row["teacher_rubric_hash"] != _rubric_hash(current_rubric):
+                raise ValueError("SFT source mismatch")
+            teacher_rollouts = source_row["teacher_rollouts"]
+            confidence_weight = source_row["confidence_weight"]
+        elif (current_rubric.strip() or reused_schedule is not None) and cfg.method in ("pref_sdpo", "teacher_sft", "hyp_reflect", "grasp_rtv"):
+            from pref_sdpo.lora import disable_lora
 
-                generation_started = gpu_slot.phase_start()
-                with disable_lora(model):
-                    t_outs, t_leaks = _generate_one(
-                        model,
-                        tokenizer,
-                        model_family,
-                        teacher_user(query, guideline=current_rubric),
-                        max_new_tokens=cfg.max_new_tokens,
-                        do_sample=False,
+            generation_started = gpu_slot.phase_start()
+            teacher_prompt = teacher_user(query, guideline=current_rubric) if current_rubric.strip() else query
+            with gpu_slot.teacher_generation(), (disable_lora(model) if parametric else torch.no_grad()):
+                t_outs, t_leaks = _generate_one(
+                    model,
+                    tokenizer,
+                    model_family,
+                    teacher_prompt,
+                    max_new_tokens=cfg.max_new_tokens,
+                    do_sample=False,
+                )
+            think_leaks += t_leaks
+            teacher_rollouts = t_outs
+            if cfg.method == "teacher_sft" and reusing_profile and not (teacher_rollouts and teacher_rollouts[0].strip()):
+                empty_count += 1
+            gpu_slot.finish_phase("teacher_generation_wall_sec", generation_started)
+
+        sample_record["confidence_weight"] = confidence_weight
+        sample_record["teacher_rollouts"] = teacher_rollouts
+        sample_record["active_rubric_hash"] = _rubric_hash(current_rubric)
+        sample_record["teacher_rubric_hash"] = _rubric_hash(current_rubric) if teacher_rollouts else ""
+        if cfg.method == "grasp_rtv":
+            if teacher_rollouts and current_rubric.strip():
+                sample_record["rtv_passed"] = bool(
+                    grasp_rtv_filter(
+                        teacher_rollouts[0],
+                        current_rubric,
+                        model=model,
+                        tokenizer=tokenizer,
+                        model_family=model_family,
+                        tau=0.75,
                     )
-                think_leaks += t_leaks
-                sample_record["teacher_rollouts"] = t_outs
-                gpu_slot.finish_phase("teacher_generation_wall_sec", generation_started)
+                )
+            else:
+                sample_record["rtv_passed"] = False
 
-        # 5) Parametric LoRA update (steps_per_round=2, replay_k=3)
+        # 5) Parametric LoRA update
         step_losses: list[float] = []
         if parametric and optimizer is not None and scheduler is not None:
+            progress(phase="optimizer")
             update_started = gpu_slot.phase_start()
             model.train()
-            for _ in range(cfg.steps_per_round):
+            for attempt in range(cfg.steps_per_round):
                 hist = rng.sample(pool, min(cfg.replay_k, len(pool))) if pool else []
                 batch = [sample_record] + hist
                 optimizer.zero_grad(set_to_none=True)
+                if (cfg.repro_audit and idx == 2 and attempt == 0 and home()
+                        and os.getenv("PREF_DIAG_ARM") == "N0"):
+                    repro.fixed_probe(model, sample_record, dict(tokenizer=tokenizer,
+                        model_family=model_family, method=cfg.method, guideline=current_rubric,
+                        device=device, beta_kl=cfg.beta_kl, confidence_weight=confidence_weight,
+                        teacher_support_weight=cfg.teacher_support_weight, jsd_scale=cfg.jsd_scale,
+                        weighting=cfg.weighting, weight_seed=cfg.seed*100000+idx*100),
+                        out_dir / "fixed_probe.json")
+                if trace:
+                    trace.capture(idx, attempt, "before", rng)
                 scale = 1.0 / len(batch)
                 did_backward = False
                 batch_loss_val = 0.0
-                for b_item in batch:
-                    loss, _ = compute_method_sample_loss(
+                stats = dict(round=idx, attempt=attempt, effective_lr=optimizer.param_groups[0]["lr"],
+                             loss_distill=0., loss_kl=0., loss_anchor=0., gradient_norm=0., diagnostics=[])
+                for slot, b_item in enumerate(batch):
+                    guideline, confidence = current_rubric, confidence_weight
+                    if support:
+                        b_item, guideline, confidence = support.resolve(
+                            b_item, sample_record, attempt, slot, actual_steps + 1)
+                    elif v4 and cfg.method == "grasp_rtv":
+                        guideline = b_item["active_rubric"]
+                        if b_item.get("rtv_passed") and b_item["teacher_rubric_hash"] != _rubric_hash(guideline):
+                            raise ValueError("Invalid RTV source version")
+                    loss, details = compute_method_sample_loss(
                         model,
                         tokenizer,
                         model_family,
                         b_item,
                         method=cfg.method,
-                        guideline=current_rubric,
+                        guideline=guideline,
+                        attention_policy=cfg.attention_policy,
+                        weighting=cfg.weighting, weight_seed=cfg.seed * 100000 + idx * 100 + attempt * 10 + slot * 2,
+                        diagnostics=stats["diagnostics"] if v4 and idx % 10 == 0 and slot == attempt == 0 else None,
                         device=device,
                         beta_kl=cfg.beta_kl,
-                        confidence_weight=confidence_weight if cfg.method == "pref_sdpo" else 1.0,
+                        confidence_weight=confidence if cfg.method == "pref_sdpo" else 1.0,
                         teacher_support_weight=cfg.teacher_support_weight,
                         jsd_scale=cfg.jsd_scale,
                     )
+                    for key in ("loss_distill", "loss_kl", "loss_sft", "loss_dpo"):
+                        if key in details:
+                            stats[key] = stats.get(key, 0.) + details[key] * scale
                     if not torch.isfinite(loss):
+                        if v4:
+                            raise FloatingPointError("Non-finite loss")
                         nan_count += 1
                         continue
                     if loss.requires_grad:
-                        (loss * scale).backward()
+                        with repro.attention(cfg.attention_policy):
+                            (loss * scale).backward()
+                        if trace:
+                            trace.capture(idx, attempt, f"backward_{slot}", rng)
                         did_backward = True
                         batch_loss_val += float(loss.item()) * scale
                 if cfg.beta_anc > 0 and anchor_pool and did_backward:
                     aq = rng.choice(anchor_pool)
-                    ak_loss = _compute_anchor_kl(model, tokenizer, model_family, aq, device)
+                    ak_loss = _compute_anchor_kl(model, tokenizer, model_family, aq, device, attention_policy=cfg.attention_policy)
+                    if v4 and not torch.isfinite(ak_loss):
+                        raise FloatingPointError("Non-finite anchor")
+                    stats["loss_anchor"] = float(ak_loss.detach())
                     if torch.isfinite(ak_loss) and ak_loss.requires_grad:
-                        (cfg.beta_anc * ak_loss).backward()
+                        with repro.attention(cfg.attention_policy):
+                            (cfg.beta_anc * ak_loss).backward()
                 if did_backward:
-                    torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+                    if trace:
+                        trace.capture(idx, attempt, "backward_total", rng)
+                    stats["gradient_norm"] = float(torch.nn.utils.clip_grad_norm_(
+                        params, cfg.grad_clip, error_if_nonfinite=v4))
                     optimizer.step()
                     scheduler.step()
+                    actual_steps += 1
                     step_losses.append(batch_loss_val)
+                if trace:
+                    trace.capture(idx, attempt, "after", rng)
+                if v4:
+                    stats.update(updated=did_backward, optimizer_step=actual_steps)
+                    append_record(out_dir / "step_metrics.jsonl", stats)
             gpu_slot.finish_phase("lora_update_wall_sec", update_started)
 
         sample_record["mean_step_loss"] = sum(step_losses) / len(step_losses) if step_losses else 0.0
         pool.append(sample_record)
-        with interactions_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
-
         last_completed_round = idx
-        if idx % cfg.save_every == 0 or idx == len(train_items):
+        pause = draining()
+        drill = (cfg.offline_mock_sim and home() and
+                 os.getenv("PREF_PILOT_DRILL") == str(idx))
+        finish = observation_complete()
+        saving = finish or pause or drill or idx % cfg.save_every == 0 or idx == len(train_items)
+        if saving:
             ckpt_path = ckpt_dir / f"round_{idx:03d}.pt"
+            files = {"rng_state.pt": dict(round=idx, global_rng=repro.state(), torch=torch.get_rng_state(),
+                    cuda=torch.cuda.get_rng_state(device=device) if device.type=="cuda" else None)}
             if parametric:
-                save_lora_checkpoint(
-                    model,
-                    ckpt_path,
-                    metadata={"round": idx, "backbone": cfg.backbone, "method": cfg.method, "seed": cfg.seed},
-                )
-                if optimizer is not None and scheduler is not None:
-                    torch.save(
-                        {"optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict()},
-                        ckpt_dir / "optimizer_state.pt",
-                    )
+                files[ckpt_path.name] = dict(lora_state_dict=lora_state_dict(model),
+                    metadata=dict(round=idx,backbone=cfg.backbone,method=cfg.method,seed=cfg.seed))
+                files["optimizer_state.pt"] = checkpoint.cpu(dict(
+                    optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), round=idx))
+        with gpu_slot.cpu_phase("checkpoint" if saving else "write_round",
+                                next_student=gpu_slot.concurrent and idx < len(train_items)):
+            with interactions_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
+            if not saving:
+                continue
             resume_payload = {
                 "last_completed_round": last_completed_round,
+                "run_fingerprint": identity, "actual_steps": actual_steps,
+                "previous_probe": compiler.previous_probe if compiler else {},
+                "external_api_calls": sim_client.external_api_calls, "cache_hits": sim_client.cache_hits,
+                "parse_failures": sim_client.parse_failures,
                 "current_rubric": current_rubric,
                 "confidence_weight": confidence_weight,
                 "pool": pool,
@@ -804,12 +1061,15 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
                 "nan_count": nan_count,
                 "empty_count": empty_count,
                 "think_leaks": think_leaks,
+                "python_rng_state": _encode_py_rng_state(rng.getstate()),
                 "memory": memory.to_dict(),
                 "ckpt_path": str(ckpt_path),
             }
-            resume_state_path.write_text(
-                json.dumps(resume_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+            checkpoint.commit(ckpt_dir, resume_payload, files)
+            if pause or drill:
+                raise SystemExit(75)
+            if finish:
+                raise SystemExit(0)
             if gpu_slot.enabled:
                 print(
                     f"[gpu_slot] {cfg.dataset}/{cfg.method} round={idx} {json.dumps(gpu_slot.timing())}",
@@ -818,6 +1078,9 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
 
     final_ckpt = ckpt_dir / f"round_{last_completed_round:03d}.pt"
     summary = {
+        "attention_policy": cfg.attention_policy,
+        "semantic_guard": cfg.semantic_guard,
+        "repro_audit": cfg.repro_audit,
         "backbone": cfg.backbone,
         "model_family": model_family,
         "dataset": cfg.dataset,
@@ -826,6 +1089,11 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         "memory_backend": cfg.memory_backend,
         "seed": cfg.seed,
         "rounds_completed": last_completed_round,
+        "planned_optimizer_steps": last_completed_round * cfg.steps_per_round if parametric else 0,
+        "total_optimizer_steps": actual_steps,
+        "scheduler_steps": scheduler.last_epoch if scheduler else 0,
+        "skipped_optimizer_steps": last_completed_round * cfg.steps_per_round - actual_steps if parametric else 0,
+        "run_fingerprint": identity,
         "uses_memory_prompt": uses_memory_prompt(cfg.method),
         "final_rubric": current_rubric,
         "reused_from": str(reused_dir) if reused_dir is not None else None,
@@ -838,7 +1106,20 @@ def _run(cfg: TrainConfig, gpu_slot: GpuSlot) -> dict[str, Any]:
         "elapsed_sec": round(time.time() - t0, 2),
         "config": asdict(cfg),
     }
-    if is_prelude:
+    if v4 and parametric:
+        with (out_dir / "step_metrics.jsonl").open() as f:
+            updates = [r for r in map(json.loads, f) if r["updated"]]
+        if len(updates) != actual_steps or summary["scheduler_steps"] != actual_steps:
+            raise ValueError("Optimization counters disagree")
+        for key, name in (("loss_distill", "distill_loss"), ("loss_kl", "kl_loss"),
+                          ("loss_anchor", "anchor_loss"), ("gradient_norm", "gradient_norm")):
+            summary["mean_" + name] = sum(r[key] for r in updates) / max(1, actual_steps)
+        if support:
+            with (out_dir / "replay_audit.jsonl").open() as f:
+                records = [json.loads(line) for line in f]
+            for key in ("refresh_performed", "refresh_cache_hit", "teacher_generation_tokens"):
+                summary[key] = sum(r[key] for r in records)
+    if is_prelude or v4:
         summary["sim_parse_failures"] = sim_client.parse_failures
     if gpu_slot.enabled:
         summary["gpu_slot_timing"] = gpu_slot.timing()
@@ -882,6 +1163,15 @@ def parse_args(argv=None) -> TrainConfig:
     p.add_argument("--teacher_support_weight", type=float, default=0.7)
     p.add_argument("--jsd_scale", type=float, default=2.0)
     p.add_argument("--gradient_checkpointing", action="store_true")
+    p.add_argument("--protocol", choices=("legacy", "v4"), default="legacy")
+    p.add_argument("--replay_mode", choices=("historical_aligned", "refresh_current"), default="historical_aligned")
+    p.add_argument("--weighting", choices=("uniform", "disagreement", "shuffled"), default="uniform")
+    p.add_argument("--attention_policy", choices=("default","policy_math"), default="default")
+    p.add_argument("--semantic_guard", choices=("legacy","strict"), default="legacy")
+    p.add_argument("--repro_audit", action="store_true")
+    p.add_argument("--evidence_guard", action="store_true")
+    p.add_argument("--smooth_gates", action="store_true")
+    p.add_argument("--dev_manifest")
     ns = p.parse_args(argv)
     return TrainConfig(**vars(ns))
 

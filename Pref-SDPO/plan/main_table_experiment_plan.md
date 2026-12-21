@@ -6,7 +6,7 @@
 
 ## 一、ACL 8 页主表（Table 1）精确结构与表头
 
-主表采用 ACL 双栏通栏表格（`\begin{table*}`），横向 **10 列**、纵向 **3 个基座 × 7 个方法 = 21 行**，全部汇报 **3 个独立随机种子（`seed ∈ {42, 123, 456}`）的 `Mean ± Std`**（正文 LaTeX 建议用紧凑下标形式 `XX.X_{\pm X.X}`），最优结果**加粗**，次优结果<u>下划线</u>，并与最强对比基线做配对 Bootstrap 95% CI 显著性检验（`*` 标注 $p < 0.05$）。
+主表采用 ACL 双栏通栏表格（`\begin{table*}`），横向 **10 列**、纵向 **3 个基座 × 6 个方法 = 18 行**（注：`HypReflect` `2609.00251` 因无官方开源代码不纳入主表），全部汇报 **3 个独立随机种子（`seed ∈ {42, 123, 456}`）的 `Mean ± Std`**（正文 LaTeX 建议用紧凑下标形式 `XX.X_{\pm X.X}`），最优结果**加粗**，次优结果<u>下划线</u>，并与最强对比基线做配对 Bootstrap 95% CI 显著性检验（`*` 标注 $p < 0.05$）。
 
 | Backbone | Method | Mem | **PRELUDE**: Summ. ($\downarrow$) | **PRELUDE**: Email ($\downarrow$) | **PRELUDE**: Acc ($\uparrow$) | **HelpSteer2**: Crea. ($\uparrow$) | **HelpSteer2**: Conc. ($\uparrow$) | **HelpSteer2**: 2D-Conf. ($\uparrow$) | **Cost**: Tok / `ms` |
 |---|---|:---:|---:|---:|---:|---:|---:|---:|---:|
@@ -14,7 +14,6 @@
 | | `Online-ICL` ($P_u^*$) | ✓ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `~88 / 48` |
 | | `Online-DPO` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
 | | `Teacher-SFT` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
-| | `HypReflect` | ✓ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `~95 / 50` |
 | | `GRASP-RTV` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
 | | **`Ours (Pref-SDPO)`** | **✗** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`32 / 37`** |
 | **`Qwen3-8B`** *(non-thinking)* | `Base` … `Ours` | ✗/✓ | `…` | `…` | `…` | `…` | `…` | `…` | `…` |
@@ -62,7 +61,7 @@
 
 ---
 
-## 三、3 个基座模型与 6 个代表性 Baseline 公平配置
+## 三、3 个基座模型与 5 个代表性 Baseline 公平配置
 
 ### 1. 三基座模型规格与模板要求
 | 基座模型 | 精度与显存模式 | 对话模板关键设置 | 备注 |
@@ -71,7 +70,7 @@
 | `Qwen3-8B` | `bfloat16`，单卡 H100 80GB | **强制 `enable_thinking=False`** | 同家族跨代升级，关闭思维链保公平 |
 | `Llama-3.1-8B-Instruct` | `bfloat16`，单卡 H100 80GB | 识别 `<|eot_id|>` 作为唯一 EOS | 跨家族验证，严禁硬编码 `<|im_end|>` |
 
-### 2. 7 个对比臂（6 Representative Baselines + `Ours`）预算与机制锁定表
+### 2. 6 个对比臂（5 Representative Baselines + `Ours`）预算与机制锁定表
 所有参数方法统一注入相同的 LoRA 规格（全层 `q/k/v/o/gate/up/down_proj`, `r=8, alpha=16.0, dropout=0.05`）、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、推理前统一 `merge_lora_fp32`；在等交互轮数下对比（`PRELUDE` 40/50 轮，`HelpSteer2` 50 轮）：
 * **训练期 Anchor KL 正则池**（非评测基准）：所有在线 KL 正则方法均统一从 `PLLM-TTA/data/UltraFeedback_ultrachat.json`（3,845 条，与 `PRELUDE` 及 `HelpSteer2` 零重叠）中每步抽取 1 条通用问题执行 Anchor KL 回放，以防 LoRA 偏离基座通用能力。
 
@@ -81,8 +80,7 @@
 | `Online-ICL` ($P_u^*$) | `✓` | 推理时将与 `Ours` 完全一致的终态编译记忆 $P_u^*$ 拼入系统提示，不更新 LoRA | 同左 | **核心强无训练对照**（剥离参数内化 vs. 纯记忆收益） |
 | `Online-DPO` | `✗` | 在线采样 2 条回复由模拟器判定偏好的二选一（`0/1`）+ 长度归一化 DPO（`beta=2.0`）+ KL 锚定 | 50 轮 A/B 选择（0 批评）+ 长度归一化 DPO + KL 锚定 | **标量偏好优化派**（含直接构造 A/B 选择） |
 | `Teacher-SFT` | `✗` | 复用与 `Ours` 完全一致的编译记忆 $P_u^*$，由冻结自教师采样回答做标准 SFT 训 LoRA | 同左 | **离线硬标签模仿派**（隔离软分布自蒸馏 vs. 硬 SFT） |
-| `HypReflect` | `✓` | 复现反思窗口假设记忆（`1–5` 置信度加权规则集），按原论文协议**同时喂给教师与学生**做 Reverse-KL 蒸馏 | 同左（每轮更新局部假设并周期反思，推理保留假设提示） | **2026 连续假设自蒸馏派**（`2609.00251`） |
-| `GRASP-RTV` | `✗` | 用开环总结记忆（无闭环可教性探针与诊断重写）+ 原版 **RTV 过滤**（仅当冻结教师单次生成满足目标偏好时保留样本）+ 在线 Forward-KL 自蒸馏 | 同左（RTV 由本地冻结裁判或规则覆盖度过滤，不做学生轨迹探针） | **2026 准则自蒸馏 SOTA**（`2609.35262`） |
+| `GRASP-RTV` | `✗` | 用开环总结记忆（无闭环可教性探针与诊断重写）+ 原版 **RTV 过滤**（本地冻结 LLM 裁判按准则覆盖度打分，仅当教师回答通过过滤时沿学生 on-policy 轨迹做 Forward-KL） | 同左 | **2026 准则自蒸馏 SOTA**（`2609.35262`） |
 | **`Ours (Pref-SDPO)`** | **`✗`** | 去话题结构化记忆（Edit-Diff 模式，M0 0-API 裁决锁定）+ **三维学生轨迹可教性闭环编译** + Mixed-Support Top-K JSD + Anchor-KL + `merge_lora_fp32` | 去话题结构化记忆（Critique 模式，M0 0-API 裁决锁定）+ **三维学生轨迹可教性闭环编译** + Mixed-Support Top-K JSD + Anchor-KL + `merge_lora_fp32` | **本文主方法** |
 
 ---
@@ -117,7 +115,10 @@
 | 阶段 | 执行内容 | H100 耗时预估 | 退出验收门槛（Go/No-Go） |
 |---|---|---:|---|
 | **Stage M0：基础设施、记忆架构裁决与 0-API 冒烟** | 实现 `Pref-SDPO/pref_sdpo/` 全部模块及 CPU 单测；先复用 Stage 2-2 真实日志执行 0-API 记忆架构二选一复验（`Evidence-Backed Dual-Store` vs `Anti-Drift M3-Shift`）并锁定最优主记忆后端；再在 3 个基座（重点检查 `Qwen3-8B` `enable_thinking=False` 与 `Llama-3.1-8B` `<|eot_id|>`）跑通 5 轮离线冒烟与 `merge_lora_fp32` 精度一致校验 | ~1.5 h (0 API) | 记忆架构 0-API 复验完成裁决且胜出后端在 S1/S4A/S3 均无静态误触发、无噪声泄漏、无多维崩盘；3 个基座单测全绿；`merge_lora_fp32` 合并前后输出差异 `|Δ| < 0.002`；`Qwen3-8B` 无 `<think>` 泄漏 |
-| **Stage M1：主基座 `Qwen2-7B-Instruct` 全表** | 跑完 `PRELUDE`（Summ. 5 用户 + Email 4 用户）× 7 方法 × 3 seeds，以及 `HelpSteer2`（4 个属性流）× 7 方法 × 3 seeds | ~18–22 h | 3-seed 全部完成且 0 空回复；`Ours` 在 `Concise` 3-seed std 显著收敛，在 `PRELUDE` 与 `2D-Conf.` 全面领先 `Online-ICL`、`HypReflect` 与 `GRASP-RTV`（$p < 0.05$） |
-| **Stage M2：跨代基座 `Qwen3-8B` 全表** | 同 M1 全部 7 方法 × 6 子流 × 3 seeds（可直接复用 M1 部分模拟用户离线参考或按同源在线流独立交互） | ~20–24 h | 趋势与 M1 一致，验证新一代更强基座下“闭环可教性编译 + 零提示 LoRA”增益不衰减 |
-| **Stage M3：跨家族基座 `Llama-3.1-8B-Instruct` 全表** | 同 M1 全部 7 方法 × 6 子流 × 3 seeds | ~20–24 h | 跨模型家族结论完全复现，排除 Qwen 系列专属过拟合质疑 |
+| **Stage M1：主基座 `Qwen2-7B-Instruct` 全表** | 跑完 `PRELUDE`（Summ. 5 用户 + Email 4 用户）× 6 方法 × 3 seeds，以及 `HelpSteer2`（4 个属性流）× 6 方法 × 3 seeds | ~15–19 h | 3-seed 全部完成且 0 空回复；`Ours` 在 `Concise` 3-seed std 显著收敛，在 `PRELUDE` 与 `2D-Conf.` 全面领先 `Online-ICL` 与 `GRASP-RTV`（$p < 0.05$） |
+| **Stage M2：跨代基座 `Qwen3-8B` 全表** | 同 M1 全部 6 方法 × 6 子流 × 3 seeds（可直接复用 M1 部分模拟用户离线参考或按同源在线流独立交互） | ~17–21 h | 趋势与 M1 一致，验证新一代更强基座下“闭环可教性编译 + 零提示 LoRA”增益不衰减 |
+| **Stage M3：跨家族基座 `Llama-3.1-8B-Instruct` 全表** | 同 M1 全部 6 方法 × 6 子流 × 3 seeds | ~17–21 h | 跨模型家族结论完全复现，排除 Qwen 系列专属过拟合质疑 |
 | **Stage M4：统一测速、显著性检验与 Table 1 自动封表** | 统一跑完所有终态 `merge_lora_fp32` 延迟基准、`HelpSteer2` 2D 跨家族盲评胜率校验与 Paired Bootstrap 95% CI，运行 `summarize_table1.py` 导出 `table1.json` / `table1.md` / `table1.tex` | ~2–3 h | 生成无缺失单元格的最终主表（Table 1）与完整统计检验日志 |
+
+## 2026-12-16 M1a 与 M1.2 V4
+[专项方案](../experiment_steps/Stage_M1_qwen2_7b_main/M1.2_V4_execution_plan.md)使用训练池独立的 200 题开发集。正式 447 题仅供锁定配置后的统一验证。六方法、四流、三种子使用统一验证程序。Base 无训练，DPO、GRASP 按方法整体审计后可复用已训练权重，缺少可复现证据或训练语义变化时整组补跑。ICL 复用同版终态档案，SFT 使用对应逐步教师数据。报告实际步数、额外生成成本、配对 seed 与缺失记录。开发结果不纳入主表，沿用原 M1 门禁。

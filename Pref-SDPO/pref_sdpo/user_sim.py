@@ -293,6 +293,8 @@ class UserSimulatorClient:
                     trust_env=False,
                     timeout=self.timeout,
                 )
+            if os.getenv("PREF_V4_LEDGER"):
+                client_kwargs["max_retries"] = 0
             self._client = OpenAI(**client_kwargs)
             return self._client
 
@@ -335,6 +337,10 @@ class UserSimulatorClient:
         prev_parse_error = False
         for attempt in range(self.max_retries):
             temp = min(0.2 * attempt, 0.6) if (attempt > 0 and prev_parse_error) else 0.0
+            if os.getenv("PREF_V4_LEDGER"):
+                from pref_sdpo.v4_audit import reserve_attempt
+                reserve_attempt(os.environ["PREF_V4_LEDGER"], os.environ["PREF_V4_STAGE"],
+                                int(os.environ["PREF_V4_LIMIT"]))
             try:
                 resp = client.chat.completions.create(
                     model=self.model,
@@ -364,7 +370,7 @@ class UserSimulatorClient:
                 last_exc = exc
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(self.sleep_time * (2**attempt), 8.0))
-        if last_fallback_reply is not None:
+        if last_fallback_reply is not None and not os.getenv("PREF_V4_LEDGER"):
             self._cache_set(key, last_fallback_reply, call_type=call_type)
             return last_fallback_reply
         raise RuntimeError(
@@ -499,7 +505,7 @@ class UserSimulatorClient:
         res = self._query_cached_or_api(
             [{"role": "user", "content": res_prompt}],
             call_type="prelude_resolution",
-            max_tokens=64,
+            max_tokens=1024,
             validate_reply=_valid_verdict,
         )
         if _parse_yes_no(res):
@@ -507,7 +513,7 @@ class UserSimulatorClient:
         ed = self._query_cached_or_api(
             [{"role": "user", "content": edit_prompt}],
             call_type="prelude_edit",
-            max_tokens=512,
+            max_tokens=2048,
             validate_reply=bool,
         )
         return {"accepted": False, "edited": ed, "resolution": res}

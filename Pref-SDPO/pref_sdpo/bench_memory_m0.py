@@ -161,6 +161,8 @@ def _score_rubrics_armorm(
         responses_by_name[name] = gen_rows
         health_by_name[name] = health
 
+    from pref_sdpo.gpu_guard import require_gpu_guard
+    require_gpu_guard(device,locked=True)
     evaluator = PersonalizationRMEvaluator(
         attribute=attribute,
         device=device,
@@ -506,6 +508,16 @@ def _render_markdown(results: dict[str, Any], decision: dict[str, Any]) -> str:
 
 
 def run_bakeoff(args) -> dict[str, Any]:
+    from pref_sdpo.gpu_guard import require_gpu_guard
+    from pref_sdpo.gpu_slot import GpuSlot
+    require_gpu_guard(args.device)
+    with GpuSlot(args.device):
+        return _guarded_bakeoff(args)
+
+
+def _guarded_bakeoff(args):
+    from pref_sdpo.gpu_guard import require_gpu_guard
+    require_gpu_guard(args.device, locked=True)
     t0 = time.time()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

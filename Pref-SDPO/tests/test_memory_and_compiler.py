@@ -6,8 +6,16 @@ import math
 
 import pytest
 
-from pref_sdpo.compiler import DistillabilityCompiler, parse_and_validate_rubric
-from pref_sdpo.memory import _parse_rule_evidence_lines, create_memory, strip_source_proper_names
+from pref_sdpo.compiler import COMPILER_USER_TEMPLATE, DistillabilityCompiler, parse_and_validate_rubric
+from pref_sdpo.memory import (
+    CRITIQUE_EXTRACT_USER,
+    EDIT_EXTRACT_USER,
+    REWRITE_SINGLE_USER,
+    _parse_rule_evidence_lines,
+    create_memory,
+    infer_all_dimensions,
+    strip_source_proper_names,
+)
 
 
 class _MockEmbedder:
@@ -399,47 +407,48 @@ def test_compiler_retains_passing_incumbent_and_replaces_failing_incumbent():
     assert res_replace.rubric_text == good_incumbent
 
 
-def test_formal_bullet_fragmentation_gate_triggers_prose_rewrite():
+def test_compiler_prompts_and_diagnostics_have_no_unfounded_numerical_or_format_priors():
+    banned_fragments = (
+        "3-4 sentences",
+        "4-5 complete sentences",
+        "105-135 words",
+        "zero preamble",
+        "action bullets",
+        "plain dash bullets",
+    )
+    for tmpl in (CRITIQUE_EXTRACT_USER, EDIT_EXTRACT_USER, REWRITE_SINGLE_USER, COMPILER_USER_TEMPLATE):
+        low = tmpl.lower()
+        for frag in banned_fragments:
+            assert frag not in low, f"Found banned prior {frag!r} in prompt template"
+
+    captured_prompts: list[str] = []
+    compiler = DistillabilityCompiler(theta_cov=0.55, max_ent_ratio=0.45, min_concise_eos_rate=0.25)
     emb = _MockEmbedder()
     mem = create_memory("evidence_dual_store", ltm_promote_count=2)
     for r in (1, 2):
         mem.ingest_feedback(
             r, f"qf_{r}", "formal", embedder=emb,
-            extractor_fn=lambda c, ft: [("Use a formal, polished, professional tone.", "formal complete sentences")],
+            extractor_fn=lambda c, ft: [("Use a formal, professional tone.", "formal register")],
         )
     for r in (3, 4):
         mem.ingest_feedback(
             r, f"qc_{r}", "concise", embedder=emb,
-            extractor_fn=lambda c, ft: [("Keep answers concise and brief.", "4-5 complete sentences")],
+            extractor_fn=lambda c, ft: [("Keep answers concise.", "direct answers")],
         )
 
-    bullet_cand = (
-        "- Use a formal tone.\n"
-        "- Deliver responses in bullet points.\n"
-        "- Keep answers concise in 4-5 sentences."
-    )
-    prose_cand = (
-        "- Use a formal, polished, professional tone.\n"
-        "- Write cohesive prose paragraphs of 4-5 complete sentences.\n"
-        "- Keep explanations concise without filler."
-    )
-    compiler = DistillabilityCompiler(theta_cov=0.55, max_ent_ratio=0.45, min_concise_eos_rate=0.25)
+    def _cap_gen(prompt, n, diags):
+        captured_prompts.append(prompt)
+        return ["- Use a formal, professional tone.\n- Keep answers concise.\n- Stop directly after answering."]
 
-    def mock_gen(prompt, n, diags):
-        if not diags:
-            return [bullet_cand]
-        assert any("formal_bullet_fragmentation" in d or "bullet" in d.lower() for d in diags)
-        return [prose_cand]
-
-    def mock_probe(cand, ctx):
-        has_bullets = "bullet points" in cand["rubric"].lower()
+    def _fail_once_probe(cand, ctx):
+        eos = 0.0 if len(captured_prompts) == 1 else 0.90
         return {
             "m_adv": 0.10,
             "m_ent": 0.20,
-            "teacher_eos_rate": 0.80,
-            "teacher_mean_words": 115.0,
-            "teacher_bullet_rate": 1.0 if has_bullets else 0.0,
-            "c_dist": 0.65 if has_bullets else 0.95,
+            "teacher_eos_rate": eos,
+            "teacher_mean_words": 80.0,
+            "teacher_bullet_rate": 0.0,
+            "c_dist": eos,
         }
 
     res = compiler.compile(
@@ -448,12 +457,16 @@ def test_formal_bullet_fragmentation_gate_triggers_prose_rewrite():
         embedder=emb,
         memory=mem,
         probe_buffer=[{"query": "Explain gravity."}],
-        cand_generator_fn=mock_gen,
-        probe_fn=mock_probe,
+        cand_generator_fn=_cap_gen,
+        probe_fn=_fail_once_probe,
     )
     assert res.did_rewrite is True
     assert res.passed_gates is True
-    assert res.rubric_text == prose_cand
+    assert len(captured_prompts) == 2
+    for prompt in captured_prompts:
+        low = prompt.lower()
+        for frag in banned_fragments:
+            assert frag not in low, f"Found banned prior {frag!r} in generated compiler prompt"
 
 
 def test_compiler_rejects_under_65_words_and_meta_prompt_leak():
@@ -474,27 +487,99 @@ def test_compiler_rejects_under_65_words_and_meta_prompt_leak():
     assert fmt2 is None and reason2 == "meta_prompt_leak"
 
 
-def test_wants_bullets_blocks_formal_prose_gate():
+def test_compiler_blocks_plain_dash_bullets_meta_leak():
+    leak_dash = (
+        "- Use clear transitions.\n"
+        "- Format the reply using plain dash bullets.\n"
+        "- Stay factually accurate."
+    )
+    fmt, _, reason = parse_and_validate_rubric(leak_dash)
+    assert fmt is None and reason == "meta_prompt_leak"
+
+
+def test_compiler_hard_gate_retains_incumbent_and_downweights_failure():
+    emb = _MockEmbedder()
+    mem = create_memory("evidence_dual_store", ltm_promote_count=2)
+    for r in (1, 2):
+        mem.ingest_feedback(
+            r, f"qc_{r}", "concise", embedder=emb,
+            extractor_fn=lambda c, ft: [("Keep answers concise.", "direct stopping")],
+        )
+    inc = "- Keep answers concise.\n- Stop directly after answering.\n- Stay accurate."
+    mem.current_rubric = inc
+    mem.ltm_dirty = False
     compiler = DistillabilityCompiler(theta_cov=0.55, max_ent_ratio=0.45, min_concise_eos_rate=0.25)
-    ctx = {
-        "core_rules": ["Use concise bullet points."],
-        "wants_concise": True,
-        "wants_formal": True,
-        "wants_bullets": True,
-    }
-    probe = {
-        "has_pairs": True,
-        "m_adv": 0.15,
-        "m_ent": 0.20,
-        "c_sem_min": 0.80,
-        "teacher_eos_rate": 0.85,
-        "teacher_mean_words": 70.0,
-        "teacher_bullet_rate": 1.0,
-    }
-    passed, failed, _ = compiler._check_gates(probe, ctx)
-    assert passed is True
-    assert "formal_bullet_fragmentation" not in failed
-    assert "formal_over_truncation" not in failed
+
+    def probe_all_fail(cand, ctx):
+        return {
+            "m_adv": -0.05,
+            "m_ent": 0.60,
+            "teacher_eos_rate": 0.10 if cand["rubric"] == inc else 0.0,
+            "teacher_mean_words": 100.0,
+            "c_dist": 0.10,
+        }
+
+    res = compiler.compile(
+        model=None,
+        tokenizer=None,
+        embedder=emb,
+        memory=mem,
+        probe_buffer=[{"query": "Explain gravity."}],
+        cand_generator_fn=lambda p, n, d: ["- Write long expansive essays.\n- Never shorten answers.\n- Be thorough."],
+        probe_fn=probe_all_fail,
+    )
+    assert res.passed_gates is False
+    assert res.confidence_weight <= 0.45
+    assert res.failed_gates
+
+
+def test_negation_stripping_prevents_false_wants_concise_on_creative_feedback():
+    dims = set(infer_all_dimensions("Use longer, flowing sentences instead of concise summaries."))
+    assert ("length", "concise") not in dims
+    assert ("length", "verbose") in dims
+    assert ("creativity", "literal") in infer_all_dimensions("Avoid metaphors and state strictly factual claims.")
+    assert ("structure", "prose") in infer_all_dimensions("Write continuous prose with no bullets.")
+
+    emb = _MockEmbedder()
+    mem = create_memory("evidence_dual_store", ltm_promote_count=2)
+    for r in (1, 2):
+        mem.ingest_feedback(
+            r,
+            f"q_crea_{r}",
+            "Use vivid metaphors and flowing imagery instead of concise summaries.",
+            embedder=emb,
+            extractor_fn=lambda c, ft: [
+                ("Use vivid metaphors and expressive imagery instead of concise summaries.", "flowing creative prose")
+            ],
+        )
+    ctx = mem.build_compiler_context()
+    assert ctx["wants_creative"] is True
+    assert ctx["wants_concise"] is False
+
+
+def test_stm_single_occurrence_does_not_pollute_core_rules_when_ltm_exists():
+    emb = _MockEmbedder()
+    mem = create_memory("evidence_dual_store", ltm_promote_count=2)
+    for r in (1, 2):
+        mem.ingest_feedback(
+            r,
+            f"qf_{r}",
+            "formal",
+            embedder=emb,
+            extractor_fn=lambda c, ft: [("Use a formal professional tone.", "formal register")],
+        )
+    mem.ingest_feedback(
+        3,
+        "q_noise",
+        "concise",
+        embedder=emb,
+        extractor_fn=lambda c, ft: [("Use flow diagrams for rock types.", "single topic quirk")],
+    )
+    ctx = mem.build_compiler_context()
+    assert len(mem.ltm) == 1
+    assert len(ctx["core_rules"]) == 1
+    assert ctx["supporting_rules"] == []
+    assert all("flow diagrams" not in r.lower() for r in ctx["core_rules"] + ctx["compiler_lines"])
 
 
 def test_strip_source_proper_names_blocks_article_entity_leak():

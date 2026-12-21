@@ -1,4 +1,4 @@
-# Stage M1 实验指令：主参考基座 `Qwen2-7B-Instruct` 主表全量实验（7 方法 × 6 子流 × 3 Seeds）
+# Stage M1 实验指令：主参考基座 `Qwen2-7B-Instruct` 主表全量实验（6 方法 × 6 子流 × 3 Seeds）
 
 > **宏观规则声明**：本实验步严格遵循 [`EXPERIMENT_RULES.md`](../EXPERIMENT_RULES.md)。**先建目录、锁定指令，再执行任何代码加固与算力/API 运行**；实验启动后同步创建并增量追加 `02_log.md`；**仅在全部实验及验收门槛通过后**方可生成 `03_conclusion.md`。
 > **前置依据**：[`Stage_M0_infra_and_smoke/03_conclusion.md`](../Stage_M0_infra_and_smoke/03_conclusion.md)（G1–G7 全项 PASS，锁定 `evidence_dual_store`）、[`technical_design.md`](../../plan/technical_design.md)、[`main_table_experiment_plan.md`](../../plan/main_table_experiment_plan.md) 第五节（Stage M1）。
@@ -10,7 +10,7 @@
 | 项目 | 设定 |
 |---|---|
 | **阶段编号** | `Stage M1`（`Stage_M1_qwen2_7b_main`） |
-| **对应主表排期** | ACL Table 1 主参考基座 `Qwen2-7B-Instruct` 全部 7 行（`Base`, `Online-ICL`, `Online-DPO`, `Teacher-SFT`, `HypReflect`, `GRASP-RTV`, `Ours (Pref-SDPO)`）× 6 个数据子流 × 3 seeds（`seed ∈ {42, 123, 456}`） |
+| **对应主表排期** | ACL Table 1 主参考基座 `Qwen2-7B-Instruct` 全部 6 行（`Base`, `Online-ICL`, `Online-DPO`, `Teacher-SFT`, `GRASP-RTV`, `Ours (Pref-SDPO)`）× 6 个数据子流 × 3 seeds（`seed ∈ {42, 123, 456}`）（注：`HypReflect` `2609.00251` 因无官方开源代码不纳入主表） |
 | **继承 M0 / V2 锁定配置** | `--memory_backend evidence_dual_store`（含 V2 记忆/编译器加固：`strip_source_proper_names`、剔除 `objective`、`not wants_bullets` 散文门禁保护、`meta_prompt_leak` 拦截、分层探针窗、`incumbent_bonus=0.15`）；LoRA `q/k/v/o/gate/up/down_proj (r=8, alpha=16.0, dropout=0.05)`、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、`beta_kl=0.015`、`beta_anc=0.03`、`teacher_support_weight=0.7`、`jsd_scale=2.0`、`max_new_tokens=256`、`merge_lora_fp32`（2026-12-12 V2 修订，经 M1.1 R50 审计 `112535` 与 V2 R50 试点 `112837` 实证锁定） |
 | **算力与 API 预算** | 单卡 NVIDIA H100 80GB 约 `~18–22 h`（支持单卡双 worker 并发越过 ~24 GiB GPU Guard 底线）；外部 API 预算明细（含共享磁盘缓存）：<br>- **在线模拟用户（`openai/gpt-6.1-sol`）**：HelpSteer2 约 `4,800` 次 + PRELUDE 训练约 `7,000–7,700` 次 + PRELUDE 留出测试 Edit Cost 约 `12,000–14,000` 次（**总计上限 `≤ 28,000` 次**）<br>- **第三家族独立裁判（`deepseek/deepseek-v4.1-flash-1017`）**：PRELUDE 留出测试 `Pref. Acc` 约 `8,400` 次（异步 CPU 执行，**0 GPU 卡时**） |
 | **代码作用域** | `Pref-SDPO/pref_sdpo/` 与 `Pref-SDPO/tests/`（仅限 M1.0 实网/多用户工程加固，严禁触碰任何既有基线代码） |
@@ -20,17 +20,17 @@
 
 ## 二、实验目标（Objective）
 
-Stage M1 旨在**零入侵前提下完成实网 API 与多用户解耦工程加固，并产出主参考基座 `Qwen2-7B-Instruct` 在 Table 1 全量 7 方法 × 6 子流 × 3 seeds 的完整正式实验结果**：
+Stage M1 旨在**零入侵前提下完成实网 API 与多用户解耦工程加固，并产出主参考基座 `Qwen2-7B-Instruct` 在 Table 1 全量 6 方法 × 6 子流 × 3 seeds 的完整正式实验结果**：
 
 1. **M1.0 实网 API 与多用户/解耦评测工程加固**（启动付费 API 前的强制前置，全部严格置于 `Pref-SDPO/pref_sdpo/`）：
    - 补齐 `user_sim.py` 的登录节点代理隧道（`TPOP2_HTTPS_PROXY` + `DefaultHttpxClient(..., trust_env=False)`）、正式跨家族模拟用户/裁判 Prompt、异常重试机制与原子文件缓存；
    - 在 `train_online.py` 中新增 `--reuse_profile_from`（供 `online_icl` 与 `teacher_sft` 严格复用 `pref_sdpo` 终态编译准则 $P_u^*$，保证公平对照且 0 额外模拟用户 API 消耗）与 `base` 快速建档模式；
    - 在 `eval_main.py` 中实现 `--gen_only` / `--score_only` GPU-CPU 解耦（GPU 仅执行合并后批量生成并持久化 `eval_generations.jsonl`，PRELUDE 的模拟用户 Edit Cost 与第三家族 `Pref. Acc` 裁判全部下沉至 CPU 节点异步并发执行），并加入 `sim_model != judge_model` 强隔离断言；
    - 补强 `baselines.py` 中 `HypReflect` 基于本地冻结基座的周期反思归并，以及 `summarize_table1.py` 对 `PRELUDE` 多用户目录（`users/{user_slug}/`）→ seed 级汇总的支持。
-2. **产出 `Qwen2-7B-Instruct` 在 `HelpSteer2`（4 流 × 7 方法 × 3 seeds）的完整主表数据**：
+2. **产出 `Qwen2-7B-Instruct` 在 `HelpSteer2`（4 流 × 6 方法 × 3 seeds）的完整主表数据**：
    - 覆盖 `hs2_creative`、`hs2_concise`、`hs2_creative_concise`、`hs2_formal_concise`（每流每 seed 在线训练 **50 轮**，与 `PRELUDE` 40/50 轮交互规模对齐，统一在固定 447 题 `helpsteer2_val_queries.json` 上由 `ArmoRM-Llama3-8B-v0.1` 的 `instruction_following × 100` 评测）；
    - 同步落盘全量 `eval_generations.jsonl`，为 `Stage M4` 2D 冲突跨家族双向盲评预留完整生成产物。
-3. **产出 `Qwen2-7B-Instruct` 在 `PRELUDE`（Summ. 5 用户 × 40/40 + Email 4 用户 × 50/50 × 7 方法 × 3 seeds）的完整主表数据**：
+3. **产出 `Qwen2-7B-Instruct` 在 `PRELUDE`（Summ. 5 用户 × 40/40 + Email 4 用户 × 50/50 × 6 方法 × 3 seeds）的完整主表数据**：
    - GPU 端完成 per-user 在线训练与留出测试集生成（`--gen_only`），CPU 节点异步并发完成归一化 Edit Cost（`openai/gpt-6.1-sol`）与 `Pref. Acc`（`deepseek/deepseek-v4.1-flash-1017`）打分。
 4. **执行 Seed-42 先行止损门禁与最终 3-seed 统计检验**：
    - 先运行 `HelpSteer2` Seed-42 验证主方法核心趋势（`Concise` 稳定高分、`2D-Conf.` 与 `PRELUDE` 领先），确认无系统性异常后再放行 Seed 123/456 与 PRELUDE 全量；
@@ -64,7 +64,7 @@ Stage M1 旨在**零入侵前提下完成实网 API 与多用户解耦工程加�
   - PRELUDE 留出测试 `Pref. Acc` 独立裁判：`deepseek/deepseek-v4.1-flash-1017`；
   - HelpSteer2 主客观裁判：`ArmoRM-Llama3-8B-v0.1`（第 6 维 `instruction_following`）。
   - **严禁**模拟用户与裁判使用同一模型（代码中强制断言 `sim_model != judge_model`）。
-- **零偏好提示契约**：`Base`、`Online-DPO`、`Teacher-SFT`、`GRASP-RTV` 与 `Ours (Pref-SDPO)` 在推理与评测输入 Prompt 中严禁携带任何偏好文本或属性标签；仅 `Online-ICL` 与 `HypReflect` 携带记忆提示（`uses_memory_prompt == True`）。
+- **零偏好提示契约**：`Base`、`Online-DPO`、`Teacher-SFT`、`GRASP-RTV` 与 `Ours (Pref-SDPO)` 在推理与评测输入 Prompt 中严禁携带任何偏好文本或属性标签；仅 `Online-ICL` 携带记忆提示（`uses_memory_prompt == True`）。
 - **算力与目录隔离**：裁判 API 评测任务一律运行于 CPU/登录节点，**严禁占用 GPU 等待网络 API**；严禁修改 `imple_armo.py`、`model.py`、`judger.py`、`rm_eval.py`、`tpop2/*`、`tta_sdpo/*` 与 `data/*`；严禁将调试/冒烟产物写入 `outputs/pref_sdpo_main/qwen2_7b/`。
 
 ---
@@ -99,13 +99,13 @@ Stage M1 旨在**零入侵前提下完成实网 API 与多用户解耦工程加�
 
 ---
 
-### M1.1 HelpSteer2 Seed-42 先行止损门禁（4 流 × 7 方法，50 轮 V2 协议，~2–2.5 h H100，~800 API）
+### M1.1 HelpSteer2 Seed-42 先行止损门禁（4 流 × 6 方法，50 轮 V2 协议，~2 h H100，~700 API）
 
-优先跑通 `seed=42` 在 4 个 HelpSteer2 属性流（`hs2_creative`, `hs2_concise`, `hs2_creative_concise`, `hs2_formal_concise`）上的全部 7 个方法，严格按以下依赖顺序执行：
+优先跑通 `seed=42` 在 4 个 HelpSteer2 属性流（`hs2_creative`, `hs2_concise`, `hs2_creative_concise`, `hs2_formal_concise`）上的全部 6 个方法，严格按以下依赖顺序执行：
 1. **`base`**（0 训练 API，立即跑 `eval_main.py` 完成 447 题 `ArmoRM` 评测与 `eval_generations.jsonl` 落盘）；
 2. **`pref_sdpo`**（`--memory_backend evidence_dual_store --max_rounds 50 --save_every 10 --lr 5e-5 --steps_per_round 3 --teacher_support_weight 0.7 --jsd_scale 2.0 --sim_model openai/gpt-6.1-sol`）；
 3. **`online_icl` 与 `teacher_sft`**（带 `--reuse_profile_from outputs/pref_sdpo_main/qwen2_7b/{dataset}/pref_sdpo/seed_42`，其中 `teacher_sft` 必须带 `--align_reused_profile --lr 5e-5 --steps_per_round 3` 与 `pref_sdpo` 严格保持逐轮准则及相同训练预算，0 训练 API）；
-4. **`online_dpo`、`hyp_reflect`、`grasp_rtv`**（带 `--max_rounds 50 --save_every 10 --lr 5e-5 --steps_per_round 3 --sim_model openai/gpt-6.1-sol`）。
+4. **`online_dpo`、`grasp_rtv`**（带 `--max_rounds 50 --save_every 10 --lr 5e-5 --steps_per_round 3 --sim_model openai/gpt-6.1-sol`）。
 
 **标准训练 + 评测命令模板（单卡双 worker 并发提交至 Slurm）**：
 ```bash
@@ -133,18 +133,18 @@ PYTHONPATH=/data/zhujiajun/PLLM-TTA:/data/zhujiajun/PLLM-TTA/Pref-SDPO \
   --run_dir outputs/pref_sdpo_main/qwen2_7b/<dataset>/<method>/seed_42
 ```
 
-> **Seed-42 先行门禁检查点**：M1.1 全部 28 个运行单元完成后，立即在 `02_log.md` 汇总 `seed=42` 的 4 流 × 7 方法 `armorm_if_100` 与 `eos_stop_rate` 对照表，核实无 `nan_count > 0`、无 `empty > 0`、无 `Concise` 失活（`EOS < 0.10`）及实网 API 解析异常后，方可启动 M1.2 与 M1.3。
+> **Seed-42 先行门禁检查点**：M1.1 全部 24 个正式主表单元（含 6 方法 × 4 流）完成后，立即在 `02_log.md` 汇总 `seed=42` 的 4 流 × 6 方法 `armorm_if_100` 与 `eos_stop_rate` 对照表，核实无 `nan_count > 0`、无 `empty > 0`、无 `Concise` 失活（`EOS < 0.10`）及实网 API 解析异常后，方可启动 M1.2 与 M1.3。
 
 ---
 
-### M1.2 HelpSteer2 全量补齐（Seed 123 & 456，4 流 × 7 方法，~6–7 h H100，~3,200 API）
+### M1.2 HelpSteer2 全量补齐（Seed 123 & 456，4 流 × 6 方法，~5–6 h H100，~2,800 API）
 
-1. 按与 M1.1 完全相同的依赖顺序（`pref_sdpo` → 复用 $P_u^*$ 的 `online_icl` / `teacher_sft` → 其余基线）依次补齐 `seed=123` 与 `seed=456`（共 56 个运行单元；`base` 因 447 题官方验证集固定，统一按规范路径落盘 3 seed `eval_summary.json`）。
+1. 按与 M1.1 完全相同的依赖顺序（`pref_sdpo` → 复用 $P_u^*$ 的 `online_icl` / `teacher_sft` → `online_dpo` / `grasp_rtv`）依次补齐 `seed=123` 与 `seed=456`（共 48 个运行单元；`base` 因 447 题官方验证集固定，统一按规范路径落盘 3 seed `eval_summary.json`）。
 2. 每完成一批次立即在 `02_log.md` 登记进度、API 命中与缓存增量，并检查 `eval_generations.jsonl` 行数均为 `447`。
 
 ---
 
-### M1.3 PRELUDE 全量 3-Seed GPU 训练与留出生成（Summ. 5 用户 + Email 4 用户 × 7 方法 × 3 seeds，~8–11 h H100）
+### M1.3 PRELUDE 全量 3-Seed GPU 训练与留出生成（Summ. 5 用户 + Email 4 用户 × 6 方法 × 3 seeds，~7–10 h H100）
 
 1. **目录规范**：
    `outputs/pref_sdpo_main/qwen2_7b/{prelude_summ|prelude_email}/{method}/seed_{s}/users/{user_slug}/`
@@ -201,9 +201,9 @@ PYTHONPATH=/data/zhujiajun/PLLM-TTA:/data/zhujiajun/PLLM-TTA/Pref-SDPO \
 | 编号 | 验收项 | 量化通过标准（缺一不可） |
 |---|---|---|
 | **M1-G1** | 前置工程与隔离 | `pytest Pref-SDPO/tests -v` 全部通过（0 failed / 0 skipped）；实网代理 + 缓存连通自检通过（二次命中 `external_api_calls == 0`）；`sim_model != judge_model` 强制断言生效 |
-| **M1-G2** | 数据完整性与运行健康度 | `qwen2_7b` 全部 7 方法 × 6 子流 × 3 seeds 完整闭环（HelpSteer2 共 84 单元、PRELUDE 共 189 用户-种子单元及 42 聚合单元无缺失），全程 `nan_count == 0`、`empty_response_count == 0`、0 OOM |
-| **M1-G3** | HelpSteer2 核心趋势与收敛性 | `Ours (Pref-SDPO)` 在 `hs2_concise` 上 3-seed std 显著收敛且无 `EOS < 0.10` 塌缩；在 `hs2_2d_conf`（`creative_concise` + `formal_concise` 宏平均）领先 `Base`、`Online-ICL`、`HypReflect` 与 `GRASP-RTV`（记录 Paired Bootstrap 95% CI 检验结果） |
-| **M1-G4** | PRELUDE 留出集表现 | `Ours (Pref-SDPO)` 在 `prelude_summ` 与 `prelude_email` 的留出 `Edit Cost` ($\downarrow$) 与跨家族 `Pref. Acc` ($\uparrow$) 上较 `Base` 大幅改善，全面优于零提示参数基线 `Online-DPO`、`Teacher-SFT`、`GRASP-RTV`，且不逊于或优于携带提示基线 `Online-ICL` 与 `HypReflect` |
+| **M1-G2** | 数据完整性与运行健康度 | `qwen2_7b` 全部 6 方法 × 6 子流 × 3 seeds 完整闭环（HelpSteer2 共 72 单元、PRELUDE 共 162 用户-种子单元及 36 聚合单元无缺失），全程 `nan_count == 0`、`empty_response_count == 0`、0 OOM |
+| **M1-G3** | HelpSteer2 核心趋势与收敛性 | `Ours (Pref-SDPO)` 在 `hs2_concise` 上 3-seed std 显著收敛且无 `EOS < 0.10` 塌缩；在 `hs2_2d_conf`（`creative_concise` + `formal_concise` 宏平均）领先 `Base`、`Online-ICL` 与 `GRASP-RTV`（记录 Paired Bootstrap 95% CI 检验结果） |
+| **M1-G4** | PRELUDE 留出集表现 | `Ours (Pref-SDPO)` 在 `prelude_summ` 与 `prelude_email` 的留出 `Edit Cost` ($\downarrow$) 与跨家族 `Pref. Acc` ($\uparrow$) 上较 `Base` 大幅改善，全面优于零提示参数基线 `Online-DPO`、`Teacher-SFT`、`GRASP-RTV`，且不逊于或优于携带提示基线 `Online-ICL` |
 | **M1-G5** | 公平性与零提示契约 | `online_icl` 与 `teacher_sft` 100% 复用 `pref_sdpo` 同 seed/同用户终态 $P_u^*$；`base` / `online_dpo` / `teacher_sft` / `grasp_rtv` / `pref_sdpo` 测试期 `uses_memory_prompt == False` 且 `mean_prompt_tokens` 与 `base` 严格一致 |
 | **M1-G6** | 跨家族隔离与算力纪律 | 核查全部汇总与 API 缓存日志：模拟用户统一为 `openai/gpt-6.1-sol`，PRELUDE 独立裁判统一为 `deepseek/deepseek-v4.1-flash-1017`（0 混用）；PRELUDE 评测 API 全部在 CPU 异步完成 |
 | **M1-G7** | 工程零入侵与封表输出 | `git status` 确认既有基线/数据/脚本 `0` 修改；`outputs/pref_sdpo_main/qwen2_7b/summary_m1/table1.{json,md,tex}` 无缺失单元格 |
@@ -217,3 +217,6 @@ PYTHONPATH=/data/zhujiajun/PLLM-TTA:/data/zhujiajun/PLLM-TTA/Pref-SDPO \
   - **排查顺序**：先核查 `compile_history.jsonl` 与 `interactions.jsonl`（确认实网批评未被 `memory.py` 误过滤且 $P_u^*$ 保留了动作证据）→ 核查 `sim_cache` 确认 `openai/gpt-6.1-sol` 返回格式与预期一致 → 如有问题仅在单 seed 单流复现修复后再重跑，**绝不带病扩大到 3-seed**。
 - **M1.3 PRELUDE 先导单用户校验止损**：若 `prelude_summ/wikipedia` 出现 `Edit-Diff` 抽取大量空规则或话题实体泄漏（如泄露文章人物/术语名词），或 `Pref. Acc` 裁判 JSON 解析失败，立即停在单用户调准 `EDIT_EXTRACT` 过滤与解析器后再放行其余 26 槽位。
 - **阶段门禁铁律**：M1-G1 至 M1-G7 任一项未通过且未完成 `03_conclusion.md`，**严禁启动 `Stage M2 (Qwen3-8B)`**。
+
+### 2026-12-16 M1.2 V4 整改补充
+V3 seed 42 的 2D 差额 3.54 已触发先行止损。按 [V4 方案](M1.2_V4_execution_plan.md) 回到 M1 内部整改。旧执行计划的 seed 42 锁定适用于历史版本。保留原始记录，V4 通过 M1a 后方可重新验证 seed 42。M1.3 单独隔离，M1 整体验收条件不变。

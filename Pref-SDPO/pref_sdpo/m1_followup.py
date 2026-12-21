@@ -77,17 +77,14 @@ def python_command(module: str, *args: str):
     return [sys.executable, "-B", "-m", f"pref_sdpo.{module}", *args]
 
 
-def batch_wrap(command: list[str], *, api: bool, gpu: bool):
+def cpu_wrap(command: list[str], *, api: bool):
     setup = [
         "set -euo pipefail",
         f"export PYTHONPATH={shlex.quote(str(ROOT) + ':' + str(ROOT / 'Pref-SDPO'))}",
         "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1",
         "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false",
     ]
-    if gpu:
-        setup.append("export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True")
-    else:
-        setup.append("export CUDA_VISIBLE_DEVICES= NVIDIA_VISIBLE_DEVICES=void")
+    setup.append("export CUDA_VISIBLE_DEVICES= NVIDIA_VISIBLE_DEVICES=void")
     if api:
         setup += [
             "unset TPOP2_HTTPS_PROXY",
@@ -119,22 +116,13 @@ def submit(root_job: str, name: str, command: list[str], *,
         if active:
             job_id = active[0].strip()
         else:
-            request = [
-                "sbatch", "--parsable", f"--job-name={name}", f"--chdir={ROOT}",
-                f"--output={ROOT / LOGS / (name + '_%j.out')}", "--open-mode=append",
-                "--nodes=1", "--ntasks=1", f"--cpus-per-task={cpus}", f"--time={walltime}",
-            ]
+            from pref_sdpo.gpu_submit import submit_job, submit_cpu
+            opts = dict(output=ROOT/LOGS/(name+"_%j.out"),cpus=cpus,walltime=walltime,dependency=dependency)
             if gpu:
-                request += ["--partition=gpu", "--gres=gpu:nvidia_h100_80gb_hbm3:1"]
+                profile = "qwen2_prelude" if "prelude" in str(command) or "pilot-gpu" in command else "qwen2_hs2"
+                job_id = submit_job(name,command,profile=profile,api=api,followup=True,**opts)
             else:
-                request += ["--partition=cpu", "--mem=4G"]
-            if dependency:
-                request.append(f"--dependency=afterany:{dependency}")
-            request.append("--wrap=" + batch_wrap(command, api=api, gpu=gpu))
-            submit_env = os.environ.copy()
-            submit_env.pop("CUDA_VISIBLE_DEVICES", None)
-            submit_env.pop("NVIDIA_VISIBLE_DEVICES", None)
-            job_id = subprocess.check_output(request, text=True, timeout=30, env=submit_env).strip().split(";", 1)[0]
+                job_id = submit_cpu(name,cpu_wrap(command,api=api),**opts)
         if not job_id.isdecimal():
             raise RuntimeError(f"Slurm 未返回 {name} 的有效作业 ID")
         jobs[name] = job_id
@@ -168,11 +156,11 @@ def run_unit(dataset: str, method: str, seed: int, *, user: str | None = None):
     if not (run_dir / evaluation).is_file() or not (run_dir / "eval_generations.jsonl").is_file():
         gen_only = ["--gen_only"] if user else []
         command = python_command("eval_main", "--run_dir", str(run_dir), *gen_only)
-        if lock := os.environ.get("PREF_SDPO_GPU_LOCK"):
+        if (lock := os.environ.get("PREF_SDPO_GPU_LOCK")) and not os.getenv("PREF_GUARD_DIR"):
             command = ["flock", lock, *command]
             started = time.monotonic()
         subprocess.run(command, check=True)
-        if lock:
+        if lock and not os.getenv("PREF_GUARD_DIR"):
             print(f"[M1 interleaved] {dataset}/{method} eval with GPU queue {time.monotonic() - started:.2f}s", flush=True)
 
 
@@ -338,6 +326,8 @@ def oom_replacement(root_job, audit, registered, oom_jobs, stop_reasons):
 def process_seed42(root_job: str, latest_job: str):
     original = terminal_job(root_job)
     terminal = original if latest_job == root_job else terminal_job(latest_job)
+    if terminal[1].split(":")[0] == "75":
+        raise RuntimeError("Resource pause requires manual confirmation")
     audit = audit_helpsteer(42)
     issues = seed42_stop_reasons(audit.scores)
     ledger = LOGS / f"m1_followup_{root_job}.json"

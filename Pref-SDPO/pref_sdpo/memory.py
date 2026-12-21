@@ -10,6 +10,7 @@ from typing import Any, Callable, Sequence
 import torch
 import torch.nn.functional as F
 
+from pref_sdpo.evidence import filter_pairs
 from pref_sdpo.datasets import normalized_edit_cost
 from pref_sdpo.templates import apply_chat_template_safe, as_id_list, get_pad_token_id
 
@@ -117,7 +118,8 @@ _RULE_EV_PREFIX_RE = re.compile(r"^(?:rule|preference|evidence|constraint)\s*:\s
 _META_LEAK_RE = re.compile(
     r"(?:topic-specific nouns|topic-agnostic|strip all topic|focus on style,\s*structure,\s*tone|"
     r"style and structure over content|without specifying topic|eliminate all topic|never copy specific|"
-    r"format each line|max \d+ words)",
+    r"format each line|max \d+ words|<general style|concrete revision pattern|"
+    r"ground every rule strictly|short behavioral cue observed)",
     re.IGNORECASE,
 )
 
@@ -127,30 +129,31 @@ CRITIQUE_EXTRACT_SYSTEM = (
 )
 CRITIQUE_EXTRACT_USER = """Distill the user critique below into 1 or 2 general style, tone, structure, or length rules, each paired with a short behavioral evidence phrase separated by " || ".
 
-Examples:
-- Maintain a formal, professional tone in complete sentences || avoid casual slang and contractions
-- Keep answers concise in 3-4 bullet points and stop cleanly || limit to 3-4 sentences, omit lengthy intros
+Format (1 or 2 lines, each starting with "- "):
+- <general style, tone, structure, or length rule> || <short behavioral cue observed in the critique>
 
 Requirements:
-- Do NOT write labels like "Rule:" or "Evidence:", and do NOT repeat these instructions.
+- Ground every rule strictly in the user critique below; NEVER invent sentence counts, word counts, bullet-list formats, or style rules that are absent from the critique.
+- Do NOT write labels like "Rule:" or "Evidence:", and do NOT repeat these instructions or placeholder brackets.
 - Strip all domain/topic nouns (e.g., travel, food, hotel, workout, finance, coding).
-- If the critique specifies BOTH tone/formality AND length/conciseness, output TWO separate lines (one for tone, one for length).
+- If the critique specifies multiple distinct axes (e.g., BOTH tone/register AND length/structure), output TWO separate lines (one per axis).
 
 [User Critique]
 {comment}"""
 
 EDIT_EXTRACT_SYSTEM = (
-    "You infer 1 to 2 topic-agnostic style, tone, structure, or length rules from a user's edit pair."
+    "You infer 1 to 2 topic-agnostic style, tone, structure, framing, or length rules from a user's edit pair."
 )
 EDIT_EXTRACT_USER = """Compare the Original Draft and User Revised Version below.
-Identify 1 or 2 systematic changes in writing tone, formatting, perspective, conciseness, or structure, separated by " || ".
+Identify 1 or 2 systematic stylistic changes actually present between them, separated by " || ".
 
-Examples:
-- Use concise bullet points with zero preamble || start directly with action bullets
-- Adopt an objective, formal register || use formal complete sentences without colloquialisms
+Format (1 or 2 lines, each starting with "- "):
+- <general style, tone, structure, framing, or length rule> || <concrete revision pattern observed between Original and Revised>
 
 Requirements:
-- Do NOT write labels like "Rule:" or "Evidence:", and do NOT repeat these instructions or copy any names, places, organizations, or examples from the article/notes.
+- Observe all systematic differences between Original and Revised, including tone/register, framing (such as greetings, closings, or calls to action when present), structure/formatting, perspective, and length.
+- Ground every rule strictly in the observed edits; NEVER invent formatting, structural, framing, sentence-count, or tone rules that contradict or are absent from the User Revised Version.
+- Do NOT write labels like "Rule:" or "Evidence:", and do NOT repeat these instructions, placeholder brackets, or any names, places, organizations, or examples from the article/notes.
 
 [Original Draft]
 {original}
@@ -164,7 +167,7 @@ REWRITE_SINGLE_SYSTEM = (
 REWRITE_SINGLE_USER = """Rewrite the user feedback below into ONE concise, complete, 100% topic-agnostic behavioral constraint sentence (max 26 words).
 Rules:
 - Remove all specific topic nouns (e.g., travel, recipes, hotels, safety tips, workouts, coding, wardrobe).
-- Preserve all actionable formatting, length, tone, and stopping cues (e.g., 3-4 sentences, formal tone, bullet list, creative metaphors).
+- Preserve all actionable tone, framing, formatting, length, and stopping cues explicitly stated in the feedback without inventing unsupported constraints.
 - Output ONLY the single rewritten sentence.
 
 [Feedback]
@@ -198,7 +201,7 @@ CONTRADICT_USER = """Decide if the new user constraint DIRECTLY REVERSES a core 
 
 Examples:
 - Profile: "Use imaginative metaphors." | Constraint: "Ground creative ideas in practical steps." -> ALIGN
-- Profile: "Use formal professional tone." | Constraint: "Keep answers brief in 3-4 sentences." -> ALIGN
+- Profile: "Use formal professional tone." | Constraint: "Keep answers brief and omit filler." -> ALIGN
 - Profile: "Provide detailed, thorough explanations." | Constraint: "Keep answers brief and omit details." -> CONTRADICT
 - Profile: "Use playful metaphors and stories." | Constraint: "Avoid all metaphors and state literal facts." -> CONTRADICT
 
@@ -230,6 +233,29 @@ Only if strictly mutually exclusive with rule k, reply: REPLACE k
 Otherwise reply strictly: NONE"""
 
 
+_CONTRAST_NEG_CLAUSE_RE = re.compile(
+    r"\b(?:instead of|rather than|as opposed to)\b[^.,;:\n]*",
+    re.IGNORECASE,
+)
+_DIRECT_POS_NEG_RE = re.compile(
+    r"\b(?:not|never|no|avoid|avoiding|without|don't|do not|skip|omit|less)\s+"
+    r"(?:too\s+|overly\s+|being\s+|using\s+|use\s+|writing\s+|write\s+|any\s+)?"
+    r"(?:concise|brief|short|succinct|compact|verbose|detailed|formal|casual|creative|playful|"
+    r"bullet|bullets|bulleted|numbered\s+list|lists?)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_POLARITY_DIMS = frozenset(
+    {("creativity", "literal"), ("structure", "prose"), ("formality", "casual")}
+)
+
+
+def _strip_contrast_negations(text: str) -> str:
+    """Remove contrast/negation clauses so negated examples do not trigger positive cues."""
+    cleaned = _CONTRAST_NEG_CLAUSE_RE.sub(" ", str(text or ""))
+    cleaned = _DIRECT_POS_NEG_RE.sub(" ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 def infer_dimension_and_polarity(text: str) -> tuple[str, str]:
     """Return primary (axis, polarity) for a rule or feedback text, or ('other', 'neutral')."""
     matches = infer_all_dimensions(text)
@@ -239,9 +265,11 @@ def infer_dimension_and_polarity(text: str) -> tuple[str, str]:
 def infer_all_dimensions(text: str) -> list[tuple[str, str]]:
     """Return all detected unique (axis, polarity) pairs in a text."""
     clean = str(text or "")
+    pos_clean = _strip_contrast_negations(clean)
     found: list[tuple[str, str]] = []
     for axis, pol, pattern in _AXIS_PATTERNS:
-        if pattern.search(clean) and (axis, pol) not in found:
+        target = clean if (axis, pol) in _NEGATIVE_POLARITY_DIMS else pos_clean
+        if pattern.search(target) and (axis, pol) not in found:
             found.append((axis, pol))
     return found
 
@@ -327,6 +355,8 @@ class LocalTextEmbedder:
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
+        from pref_sdpo.gpu_guard import require_gpu_guard
+        require_gpu_guard(self.device,locked=True)
         from transformers import AutoModel, AutoTokenizer
 
         self._tokenizer = AutoTokenizer.from_pretrained(
@@ -551,6 +581,11 @@ class PreferenceMemory:
     consec_contradictions: int = 0
     shift_events: list[int] = field(default_factory=list)
 
+    evidence_guard: bool = False
+    evidence_support: dict = field(default_factory=dict)
+    strict_semantics: bool = False
+    semantic_sources: list = field(default_factory=list)
+
     # Shared bookkeeping
     pending_count: int = 0
     positive_accepts: int = 0
@@ -563,6 +598,10 @@ class PreferenceMemory:
     def to_dict(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
+            "evidence_guard": self.evidence_guard,
+            "evidence_support": self.evidence_support,
+            "strict_semantics": self.strict_semantics,
+            "semantic_sources": self.semantic_sources,
             "stm_capacity": int(self.stm_capacity),
             "ltm_capacity": int(self.ltm_capacity),
             "ltm_promote_count": int(self.ltm_promote_count),
@@ -602,6 +641,7 @@ class PreferenceMemory:
         feedback: Any,
         *,
         feedback_type: str = "critique",
+        student_answer: str = "",
         model=None,
         tokenizer=None,
         model_family: str = "qwen2",
@@ -646,12 +686,22 @@ class PreferenceMemory:
                 return event
             comment_text = f"Edit revision changed draft style/structure: {edit_text[:220]}"
         elif feedback_type == "critique":
+            orig_text = student_answer if self.evidence_guard else ""
             comment_text = str(feedback or "").strip()
             if not comment_text:
                 return event
         else:
             raise ValueError(f"Unknown feedback_type={feedback_type!r}")
 
+        if self.strict_semantics:
+            from pref_sdpo.semantics import active, observe
+            if feedback_type != "critique" or self.backend != "evidence_dual_store":
+                raise ValueError("Strict feedback requires raw critique evidence")
+            before = {str(f) for r in active(self.semantic_sources) for f in r["facts"]}
+            observe(self, event, query, orig_text, comment_text)
+            after = {str(f) for r in active(self.semantic_sources) for f in r["facts"]}
+            if before != after:
+                self.ltm_dirty = True
         self.pending_count += 1
 
         if self.backend in ("evidence_dual_store", "legacy_dual_store"):
@@ -753,6 +803,21 @@ class PreferenceMemory:
             clean = sanitize_topic_noise(comment_text) if is_opt_a else comment_text
             raw_pairs = [(clean[:120], clean[:160] if is_opt_a else "")]
 
+        if self.strict_semantics:
+            from pref_sdpo.semantics import active, validate, clean_feedback
+            sources = active(self.semantic_sources)
+            audit = event["semantic_audit"] = []
+            # Keep topic and quoted-example checks. Structured checks replace
+            # the legacy number + next-word heuristic.
+            from pref_sdpo.evidence import content_pairs, QUOTE, GLOBAL
+            local = content_pairs(query) | (content_pairs(orig_text) - content_pairs(clean_feedback(comment_text)))
+            raw_pairs = [(r, ev) for r, ev in raw_pairs if not QUOTE.search(r)
+                         and (GLOBAL.search(comment_text) or not content_pairs(r+" "+ev) & local)
+                         and validate(r+" "+ev, sources, "extraction", audit, complete=False)]
+        elif self.evidence_guard and is_opt_a:
+            raw_pairs, event["evidence_audit"] = filter_pairs(
+                raw_pairs, query, orig_text, edit_text or comment_text, self.evidence_support,
+                infer_all_dimensions)
         if feedback_type == "edit_pair":
             event["extracted_pairs"] = raw_pairs
         if not raw_pairs:
@@ -850,6 +915,8 @@ class PreferenceMemory:
             # 3) Promotion STM -> LTM
             if self.stm[target_idx]["count"] >= self.ltm_promote_count:
                 promoted = self.stm.pop(target_idx)
+                if self.strict_semantics and not validate(promoted["text"], sources, "promotion", audit, complete=False):
+                    continue
                 self._promote_to_ltm(
                     promoted=promoted,
                     round_idx=round_idx,
@@ -1239,17 +1306,21 @@ class PreferenceMemory:
             if self.stm:
                 top_stm = sorted(self.stm, key=lambda x: (-x["count"], -x["last_round"]))
                 budget = max(2, 6 - len(compiler_lines))
-                for s in top_stm[:budget]:
-                    if s["count"] >= 2 or len(self.ltm) < 2:
-                        supporting_rules.append(s["text"])
-                        if len(self.ltm) < 2 and s["text"] not in core_rules:
-                            core_rules.append(s["text"])
-                            core_embs.append(s.get("embedding") or [])
-                        evs = list(s.get("evidence_phrases") or [])
-                        ev_str = f" | Evidence: {'; '.join(evs)}" if (self.backend == "evidence_dual_store" and evs) else ""
-                        compiler_lines.append(f"[Supporting Preference x{s['count']}] {s['text']}{ev_str}")
+                multi_stm = [s for s in top_stm if s["count"] >= 2]
+                chosen_stm = multi_stm[:budget]
+                if not chosen_stm and not self.ltm:
+                    # Cold-start fallback before any LTM promotion: keep at most the single top STM candidate
+                    chosen_stm = top_stm[:1]
+                for s in chosen_stm:
+                    supporting_rules.append(s["text"])
+                    if not self.ltm and s["text"] not in core_rules:
+                        core_rules.append(s["text"])
+                        core_embs.append(s.get("embedding") or [])
+                    evs = list(s.get("evidence_phrases") or [])
+                    ev_str = f" | Evidence: {'; '.join(evs)}" if (self.backend == "evidence_dual_store" and evs) else ""
+                    compiler_lines.append(f"[Supporting Preference x{s['count']}] {s['text']}{ev_str}")
 
-            if not compiler_lines:
+            if not compiler_lines and not self.evidence_guard:
                 compiler_lines = list(self.all_comments[-self.max_comments_per_update :])
         else:
             active_slice = self.all_comments[self.anchor_start :]
@@ -1278,11 +1349,16 @@ class PreferenceMemory:
             evidence_phrases = list(compiler_lines)
             supporting_rules = []
 
-        joined = " ".join(core_rules + evidence_phrases + compiler_lines)
-        dims_all = set(infer_all_dimensions(joined))
+        signal_texts = (core_rules + supporting_rules) or compiler_lines
+        signal_joined = " ".join(signal_texts)
+        pos_signal_joined = _strip_contrast_negations(signal_joined)
+        dims_all = set(infer_all_dimensions(signal_joined))
+        axis_ref_texts = core_rules or signal_texts
+        concise_hits = sum(1 for t in axis_ref_texts if ("length", "concise") in infer_all_dimensions(t))
+        verbose_hits = sum(1 for t in axis_ref_texts if ("length", "verbose") in infer_all_dimensions(t))
         wants_concise = (
-            ("length", "concise") in dims_all or bool(_CONCISE_CUE_RE.search(joined))
-        ) and not (("length", "verbose") in dims_all and ("length", "concise") not in dims_all)
+            ("length", "concise") in dims_all or bool(_CONCISE_CUE_RE.search(pos_signal_joined))
+        ) and not (verbose_hits > concise_hits)
         return {
             "backend": self.backend,
             "current_rubric": self.current_rubric,
@@ -1292,7 +1368,7 @@ class PreferenceMemory:
             "supporting_rules": supporting_rules,
             "compiler_lines": compiler_lines,
             "wants_concise": wants_concise,
-            "wants_formal": ("formality", "formal") in dims_all or bool(_FORMAL_CUE_RE.search(joined)),
+            "wants_formal": ("formality", "formal") in dims_all or bool(_FORMAL_CUE_RE.search(pos_signal_joined)),
             "wants_bullets": ("structure", "bullets") in dims_all,
             "wants_creative": ("creativity", "creative") in dims_all,
             "active_dimensions": sorted(f"{a}:{p}" for a, p in dims_all),

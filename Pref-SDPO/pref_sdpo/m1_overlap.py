@@ -136,6 +136,13 @@ def run_interleaved(units: list[tuple[str, str]], run_one: Callable[[str, str], 
     if not job_id.isdecimal():
         raise ValueError("Expected a numeric Slurm job ID")
 
+    if os.getenv("PREF_GUARD_DIR"):
+        from pref_sdpo.gpu_guard import boundary
+        def checked(*args):
+            boundary()
+            run_one(*args)
+        _run_units(units, checked)
+        return {"supervised":True}
     gpu_uuid = _allocated_gpu_uuid()
     log_dir.mkdir(parents=True, exist_ok=True)
     csv_path = log_dir / f"m1_gpu_usage_{job_id}.csv"

@@ -208,6 +208,8 @@ def load_backbone(
     dtype: str = "bfloat16",
 ):
     """Load local HF causal LM and tokenizer cleanly with Pad/EOS configured."""
+    from pref_sdpo.gpu_guard import require_gpu_guard
+    require_gpu_guard(device,locked=True)
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     model_path, family = resolve_backbone_path(backbone_or_path)

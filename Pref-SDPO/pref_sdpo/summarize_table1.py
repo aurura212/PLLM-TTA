@@ -9,7 +9,7 @@ from pathlib import Path
 import random
 from typing import Any
 
-from pref_sdpo.baselines import ALL_METHODS, uses_memory_prompt
+from pref_sdpo.baselines import TABLE1_METHODS, uses_memory_prompt
 
 _PRELUDE_EXPECTED_USERS = {
     "prelude_summ": 5,
@@ -134,7 +134,12 @@ def aggregate_prelude_users(root: Path) -> list[Path]:
     return written
 
 
-def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None) -> dict[str, Any]:
+def summarize_directory(
+    root_dir: str | Path,
+    out_dir: str | Path | None = None,
+    *,
+    strict_complete: bool = True,
+) -> dict[str, Any]:
     root = Path(root_dir)
     dest = Path(out_dir) if out_dir else root
     dest.mkdir(parents=True, exist_ok=True)
@@ -143,10 +148,23 @@ def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None)
 
     # Collect seed-level eval_summary.json (excluding per-user files under users/)
     cells: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = {}
+    skipped_incomplete: list[dict[str, Any]] = []
     for ev_path in sorted(root.rglob("eval_summary.json")):
         if "users" in ev_path.parts:
             continue
         data = json.loads(ev_path.read_text(encoding="utf-8"))
+        if strict_complete and data.get("complete_users") is False:
+            skipped_incomplete.append(
+                {
+                    "backbone": str(data.get("backbone")),
+                    "method": str(data.get("method")),
+                    "dataset": str(data.get("dataset")),
+                    "seed": int(data["seed"]),
+                    "num_users": data.get("num_users"),
+                    "expected_users": data.get("expected_users"),
+                }
+            )
+            continue
         key = (str(data["backbone"]), str(data["method"]), str(data["dataset"]))
         cells.setdefault(key, {})[int(data["seed"])] = data
 
@@ -154,7 +172,7 @@ def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None)
     rows_out: list[dict[str, Any]] = []
 
     for bb in backbones:
-        for method in ALL_METHODS:
+        for method in TABLE1_METHODS:
             def _collect_map(ds: str, metric: str) -> dict[int, float]:
                 seed_map = cells.get((bb, method, ds), {})
                 out: dict[int, float] = {}
@@ -164,28 +182,39 @@ def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None)
                         out[int(s)] = float(m[metric])
                 return out
 
-            def _collect(ds: str, metric: str) -> list[float]:
-                return [v for _, v in sorted(_collect_map(ds, metric).items())]
+            def _ordered_vals(val_map: dict[int, float]) -> list[float]:
+                return [val_map[s] for s in sorted(val_map)]
 
-            summ_cost = _collect("prelude_summ", "edit_cost")
-            email_cost = _collect("prelude_email", "edit_cost")
+            summ_cost_map = _collect_map("prelude_summ", "edit_cost")
+            email_cost_map = _collect_map("prelude_email", "edit_cost")
             summ_acc_map = _collect_map("prelude_summ", "pref_acc")
             email_acc_map = _collect_map("prelude_email", "pref_acc")
             common_acc_seeds = sorted(set(summ_acc_map) & set(email_acc_map))
             if common_acc_seeds:
-                acc_vals = [0.5 * (summ_acc_map[s] + email_acc_map[s]) for s in common_acc_seeds]
+                acc_map = {s: 0.5 * (summ_acc_map[s] + email_acc_map[s]) for s in common_acc_seeds}
+            elif not strict_complete:
+                acc_map = dict(summ_acc_map or email_acc_map)
             else:
-                acc_vals = list(summ_acc_map.values()) + list(email_acc_map.values())
+                acc_map = {}
 
-            crea_vals = _collect("hs2_creative", "armorm_if_100")
-            conc_vals = _collect("hs2_concise", "armorm_if_100")
+            crea_map = _collect_map("hs2_creative", "armorm_if_100")
+            conc_map = _collect_map("hs2_concise", "armorm_if_100")
             fc_map = _collect_map("hs2_formal_concise", "armorm_if_100")
             cc_map = _collect_map("hs2_creative_concise", "armorm_if_100")
             common_conf_seeds = sorted(set(fc_map) & set(cc_map))
             if common_conf_seeds:
-                conf_vals = [0.5 * (fc_map[s] + cc_map[s]) for s in common_conf_seeds]
+                conf_map = {s: 0.5 * (fc_map[s] + cc_map[s]) for s in common_conf_seeds}
+            elif not strict_complete:
+                conf_map = dict(fc_map or cc_map)
             else:
-                conf_vals = list(fc_map.values()) or list(cc_map.values())
+                conf_map = {}
+
+            summ_cost = _ordered_vals(summ_cost_map)
+            email_cost = _ordered_vals(email_cost_map)
+            acc_vals = _ordered_vals(acc_map)
+            crea_vals = _ordered_vals(crea_map)
+            conc_vals = _ordered_vals(conc_map)
+            conf_vals = _ordered_vals(conf_map)
 
             # Latency / tokens if present
             tok_vals: list[float] = []
@@ -221,12 +250,20 @@ def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None)
                     "prelude_email": email_cost,
                     "prelude_acc": acc_vals,
                 },
+                "raw_seed_maps": {
+                    "hs2_crea": crea_map,
+                    "hs2_conc": conc_map,
+                    "hs2_2d_conf": conf_map,
+                    "prelude_summ": summ_cost_map,
+                    "prelude_email": email_cost_map,
+                    "prelude_acc": acc_map,
+                },
             }
             rows_out.append(row)
 
-    # Paired bootstrap checks for Pref-SDPO vs baselines across key metrics
+    # Paired bootstrap checks for Pref-SDPO vs baselines aligned strictly by common seed IDs
     sig_tests: dict[str, Any] = {}
-    compare_baselines = ("online_icl", "hyp_reflect", "grasp_rtv", "teacher_sft", "online_dpo")
+    compare_baselines = ("online_icl", "grasp_rtv", "teacher_sft", "online_dpo")
     compare_metrics = ("hs2_conc", "hs2_2d_conf", "prelude_summ", "prelude_email", "prelude_acc")
     for bb in backbones:
         ours_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == "pref_sdpo"), None)
@@ -237,12 +274,22 @@ def summarize_directory(root_dir: str | Path, out_dir: str | Path | None = None)
             if base_row is None:
                 continue
             for metric_k in compare_metrics:
-                vals_a = ours_row["raw_lists"].get(metric_k, [])
-                vals_b = base_row["raw_lists"].get(metric_k, [])
-                if vals_a and vals_b and len(vals_a) == len(vals_b):
-                    sig_tests[f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"] = paired_bootstrap_ci(vals_a, vals_b)
+                map_a = ours_row["raw_seed_maps"].get(metric_k, {})
+                map_b = base_row["raw_seed_maps"].get(metric_k, {})
+                common_seeds = sorted(set(map_a) & set(map_b))
+                if common_seeds:
+                    res = paired_bootstrap_ci(
+                        [map_a[s] for s in common_seeds],
+                        [map_b[s] for s in common_seeds],
+                    )
+                    res["seeds"] = [int(s) for s in common_seeds]
+                    sig_tests[f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"] = res
 
-    payload = {"rows": rows_out, "significance_tests": sig_tests}
+    payload = {
+        "rows": rows_out,
+        "significance_tests": sig_tests,
+        "skipped_incomplete": skipped_incomplete,
+    }
     (dest / "table1.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Markdown Table 1
@@ -298,12 +345,13 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Summarize Pref-SDPO runs into Table 1")
     p.add_argument("--root_dir", required=True)
     p.add_argument("--out_dir", default=None)
+    p.add_argument("--allow_incomplete", action="store_true")
     return p.parse_args(argv)
 
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    summarize_directory(args.root_dir, args.out_dir)
+    summarize_directory(args.root_dir, args.out_dir, strict_complete=not args.allow_incomplete)
     print(f"[summarize_table1] Exported table1.json / table1.md / table1.tex to {args.out_dir or args.root_dir}")
 
 

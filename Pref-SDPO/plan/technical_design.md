@@ -207,3 +207,35 @@ PLLM-TTA/Pref-SDPO/
    - `build_compiler_context() -> dict`：输出供编译器消费的结构化规则列表、核心维度向量与行为证据短语。
 3. `compiler.DistillabilityCompiler.compile(model, tokenizer, embedder, memory, probe_buffer) -> CompiledRubricResult`：返回 `rubric_text`（$P_u^*$）、`distillability_score`、三维探针明细 `(m_adv, m_ent, m_ctrl)` 及是否触发了诊断重写 `did_rewrite`。
 4. `train_online.run(cfg)`：按严格统一随机种子、断点续跑与独立 API 缓存目录执行，输出标准化的 `checkpoints/`、`interactions.jsonl`、`compile_history.jsonl`、`train_summary.json`。
+
+## M1a / V4 内化实验增补（2026-12-16）
+在 M1a 中使用显式 V4 协议，未启用的 PRELUDE 与旧作业保持原语义。历史学生支撑来自采样时的策略。历史教师支撑使用原档案及其置信度，或将历史题交给当前冻结教师重新生成，缓存按模型、模板、解码配置、问题和档案精确匹配。逐条校验实际监督版本，Teacher-SFT 读取同一份监督记录。GRASP-RTV 保留 RTV 判定，沿原判定对应的档案回放。
+证据增强区分长期行为、局部条件及引用示例。普通定量限制至少由两个不同问题独立支持，明确长期要求可直接使用。编译及回退均需检查来源。行为探针沿用任务生成上限，相同档案的连续两次探针可合并，漂移清空。
+候选损失在每个含 EOS 的回答内计算 d=Top100-JSD(q,π0)，u=min(3,1+0.5d/(mean(d)+1e-8))，以停止梯度的 u/mean(u) 加权原 JSD。对照打乱同一权重向量，单独设置随机流。保持 KL、Anchor、混合比例、学习率与梯度裁剪不变。记录实际优化及调度次数、跳步、各项损失和教师刷新成本。原有实验数字只属于历史协议。
+
+## 单卡资源监管接口（M0b）
+GPU 作业由一个 `pref_sdpo.gpu_guard run` 进程监督。统一 `PREF_GUARD_DIR` 和 `PREF_SDPO_GPU_LOCK` 贯穿作业与所有阶段，`gpu_scheduler.Task` 用唯一名称、参数数组、先决任务和显存估算描述独立工作。禁止跨依赖抢跑、改写轨迹顺序或用验证分数决定资源优先级。每个子进程有单独的随机状态，训练和评测均经过相同设备锁。外部裁判不占 GPU，ArmoRM 在 GPU 本地评分。
+
+训练将 CPU 快照写到独立代目录，逐文件 SHA256 校验，以原子更新的 `resume_state.json` 为提交点，兼容路径只供完成后审计使用。保留原每 10 轮存档要求。生成批次按提示、权重、版本和解码配置隔离，评分以完整生成文件与实际 RM 输入为键，保持去重和批次不变。旧冻结快照仍使用原训练与恢复协议，只支持在原可恢复边界交接。详情见 [M0b 运行手册](../experiment_steps/Stage_M0b_gpu_guard/operations.md)。
+
+
+## M0c GPU 提交与运行约束
+开发指令见仓库和子项目两级 AGENTS.md。启动器向 `pref_sdpo.gpu_submit.submit_job` 传递作业名、参数数组、profile、墙钟预算和日志路径。提交前对 Pref-SDPO 的 Python 与 Shell 文件做离线检查，核对资源验收证明及受限离线入口。监督器绑定参数、直接传入的脚本、源码摘要与 Slurm 分配，训练和评测入口验证监督器祖先进程、启动时刻、命令行、GPU UUID、最新采样与 GpuSlot。运行中的控制文件须由当前作业产生。
+
+M0c 只验收工程约束。M0b 负责实卡资源验收。冻结版本的 V4 训练子进程由当前父进程在启动前验证，再由原有设备锁交接。修改冻结快照将导致兼容性检查失败。
+
+## M0d 单卡效率复验设计（待实施）
+
+沿用 M0b 监督器与 M0c 提交器。增加按进程记录的阶段起止、设备锁区间、任务就绪时间及显存余量，以时间区间并集计算空档。允许在设备锁外准备只读 CPU 输入，在依赖满足后优先运行剩余工作较长的流。保持已有数值运算顺序、批次和随机状态。新试验使用独立限额与清单，禁止重置 M0b 账本。资格必须绑定实际训练快照、调度版本、配置和原始验收证据，现行资格校验在扩展完成前保持拒绝。详见 [M0d 指令](../experiment_steps/Stage_M0d_gpu_efficiency/01_instruction.md)。
+
+### 2026-12-17 方案 C 修订
+
+按用户选择，M0d 采用一次独立零 API 复验。仅 Qwen2 HS2 Pref-SDPO 单序列贪婪学生与教师生成可持共享锁，最多两路，锁切换前同步，按显存余量准入，独占请求等待时阻止新读者插队。生产最低均值 55%、最低完整窗口 53%，目标仍为 65%/60%。仅适用于 M0d 新路径，不修改 M0b 结论、集群保护线、风险策略或旧训练快照。未适配的冻结 V4 禁止使用新证明。
+
+### M0e 训练分叉诊断
+
+独立离线诊断仅通过受限 m0e 入口执行。比较单次分配中的独占重复、共享生成、严格确定性与数学注意力后端。只记录诊断摘要，不向生产路径签发资格。见 [M0e 指令](../experiment_steps/Stage_M0e_gradient_diagnosis/01_instruction.md)。
+
+### M0f 可复现训练和约束验证
+
+依据 M0e 同卡对照，新增默认关闭的 policy_math、strict 与 repro_audit。仅带梯度策略前向和反向重算进入数学 SDPA。严格模式按有效反馈证据绑定数量、单位、方向与范围，覆盖候选、旧档案、回退和历史监督。新增受限离线入口，不修改已冻结快照，禁止跨协议复用。详见 [M0f 指令](../experiment_steps/Stage_M0f_reproducibility_semantics/01_instruction.md)。

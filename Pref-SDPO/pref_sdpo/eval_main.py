@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+from pref_sdpo.gpu_guard import boundary, home, progress, read, sha, write, require_gpu_guard
+from pref_sdpo.gpu_slot import CURRENT, GpuSlot, staged_weights
+from pref_sdpo.replay import fingerprint, source_digest
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
@@ -53,8 +57,10 @@ def _generate_batch(
     model_family: str,
     user_texts: list[str],
     *,
+    journal=None,
     batch_size: int = 32,
     max_new_tokens: int = 256,
+    release_slot: bool = True,
 ) -> tuple[list[str], float, int, float, list[bool], list[int]]:
     device = next(model.parameters()).device
     prev_side = getattr(tokenizer, "padding_side", "right")
@@ -72,7 +78,23 @@ def _generate_batch(
 
     try:
         for start in range(0, len(user_texts), batch_size):
+            require_gpu_guard(device, locked=True)
             chunk = user_texts[start : start + batch_size]
+            boundary()
+            part = journal / f"{start}.json" if journal else None
+            if part and part.exists():
+                old = read(part)
+                if old["start"] != start or len(old["answers"]) != len(chunk):
+                    raise ValueError("Invalid generation checkpoint")
+                responses.extend(old["answers"])
+                eos_flags.extend(old["eos"])
+                stops += sum(old["eos"])
+                think_leaks += old["leaks"]
+                per_item_prompt_toks.extend(old["tokens"])
+                prompt_toks_total += sum(old["tokens"])
+                continue
+            progress(phase="generate", batch_start=start)
+            leaks_before = think_leaks
             prompts = [
                 apply_chat_template_safe(
                     tokenizer,
@@ -114,6 +136,19 @@ def _generate_batch(
                     except AssertionError:
                         think_leaks += 1
                 responses.append(txt)
+            del encoded, gen, seq
+            if part:
+                if release_slot:
+                    slot = CURRENT.get()
+                    with slot.cpu_phase("save_batch") if slot else nullcontext():
+                        write(part, dict(start=start,answers=responses[start:],eos=eos_flags[start:],
+                                         leaks=think_leaks-leaks_before,tokens=per_item_prompt_toks[start:]))
+                        progress(batch_checkpoint=str(part.resolve()))
+                else:
+                    write(part, dict(start=start,answers=responses[start:],eos=eos_flags[start:],
+                                     leaks=think_leaks-leaks_before,tokens=per_item_prompt_toks[start:]))
+                    progress(batch_checkpoint=str(part.resolve()))
+                boundary()
     finally:
         tokenizer.padding_side = prev_side
 
@@ -132,6 +167,7 @@ def run_verify_merge(
 ) -> dict[str, Any]:
     device = next(model.parameters()).device
     pad_id = get_pad_token_id(tokenizer)
+    require_gpu_guard(device, locked=True)
     input_ids_list: list[torch.Tensor] = []
     model.eval()
     with torch.no_grad():
@@ -171,6 +207,8 @@ def run_bench_latency(
     device = next(model.parameters()).device
     pad_id = get_pad_token_id(tokenizer)
     model.eval()
+
+    require_gpu_guard(device,locked=True)
 
     def _run_one(u: str) -> int:
         p_str = apply_chat_template_safe(
@@ -221,14 +259,20 @@ def _generate_and_save(
     dataset: str,
     method: str,
     seed: int,
+    shared_model=None,
+    shared_items=None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    require_gpu_guard(args.device,locked=True,backbone=backbone,dataset=dataset)
     rubric = str(train_summary.get("final_rubric") or "")
     ckpt_path = args.ckpt or train_summary.get("checkpoint_path")
 
-    tokenizer, model, model_family = load_backbone(backbone, device=args.device, dtype=args.dtype)
+    tokenizer, model, model_family = shared_model or load_backbone(staged_weights(backbone), device=args.device, dtype=args.dtype)
     parametric = is_parametric_method(method) and ckpt_path and Path(ckpt_path).is_file()
+    if is_parametric_method(method) and not parametric:
+        raise FileNotFoundError(f"Missing adapter for {method}")
     if parametric:
-        inject_lora(model, r=8, alpha=16.0, dropout=0.0)
+        if shared_model is None:
+            inject_lora(model, r=8, alpha=16.0, dropout=0.0)
         load_lora_checkpoint(model, ckpt_path)
 
     user_id = train_summary.get("user_id")
@@ -240,8 +284,13 @@ def _generate_and_save(
         is_prelude = True
         raw_queries = [x["prompt"] for x in test_items]
     elif dataset in HELPSTEER2_DATASETS:
-        split = load_helpsteer2_split(dataset, seed)
-        test_items = split["test"]
+        if shared_items is not None:
+            test_items = shared_items
+        elif getattr(args, "dev_manifest", None):
+            from pref_sdpo.v4_audit import load_dev
+            test_items = load_dev(args.dev_manifest, dataset)
+        else:
+            test_items = load_helpsteer2_split(dataset, seed)["test"]
         is_prelude = False
         raw_queries = [x["query"] for x in test_items]
     else:
@@ -264,13 +313,26 @@ def _generate_and_save(
         for q in raw_queries
     ]
 
+    eff_max_new_tokens = (
+        int(args.max_new_tokens)
+        if args.max_new_tokens is not None
+        else int((train_summary.get("config") or {}).get("max_new_tokens") or 256)
+    )
+    extra = {}
+    if home():
+        key = fingerprint([source_digest(), train_summary, eval_prompts, args.eval_batch_size,
+                           eff_max_new_tokens, args.dtype, sha(Path(ckpt_path)) if parametric else None])
+        extra["journal"] = run_dir / ".generation" / key
+    if shared_model is not None:
+        extra["release_slot"] = False
     responses, eos_rate, think_leaks, mean_prompt_toks, eos_flags, per_item_ptoks = _generate_batch(
         model,
         tokenizer,
         model_family,
         eval_prompts,
         batch_size=args.eval_batch_size,
-        max_new_tokens=args.max_new_tokens,
+        max_new_tokens=eff_max_new_tokens,
+        **extra,
     )
 
     latency_info = None
@@ -286,9 +348,10 @@ def _generate_and_save(
         )
 
     del model, tokenizer
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if shared_model is None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     gen_rows: list[dict[str, Any]] = []
     for item, raw_q, eval_p, resp, eos_hit, ptok in zip(
@@ -325,6 +388,7 @@ def _generate_and_save(
         "seed": seed,
         "num_eval": len(gen_rows),
         "uses_memory_prompt": use_mem,
+        "max_new_tokens": eff_max_new_tokens,
         "eos_stop_rate": round(eos_rate, 4),
         "think_leak_count": int(think_leaks),
         "mean_prompt_tokens": round(mean_prompt_toks, 2),
@@ -389,7 +453,7 @@ def _score_prelude_rows(args, run_dir: Path, gen_rows: list[dict[str, Any]]) -> 
     }
 
 
-def evaluate_run(args) -> dict[str, Any]:
+def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
     if args.gen_only and args.score_only:
         raise ValueError("Cannot specify both --gen_only and --score_only")
 
@@ -401,6 +465,10 @@ def evaluate_run(args) -> dict[str, Any]:
     seed = int(args.seed if args.seed is not None else train_summary["seed"])
     is_prelude = dataset in PRELUDE_DATASETS
 
+    if not (is_prelude and args.score_only):
+        require_gpu_guard(args.device,locked=True,backbone=backbone,dataset=dataset)
+    if is_prelude and not args.gen_only and home() and not args.offline_mock_sim:
+        raise RuntimeError("External scoring requires a separate CPU job")
     if args.score_only:
         gen_path = run_dir / "eval_generations.jsonl"
         meta_path = run_dir / "eval_gen_meta.json"
@@ -434,24 +502,51 @@ def evaluate_run(args) -> dict[str, Any]:
     if is_prelude:
         metrics.update(_score_prelude_rows(args, run_dir, gen_rows))
     else:
+        require_gpu_guard(args.device, locked=True, backbone=backbone, dataset=dataset)
         attr = dataset[len("hs2_") :] if dataset in HELPSTEER2_DATASETS else str(gen_rows[0]["attribute"])
-        evaluator = PersonalizationRMEvaluator(
+        evaluator = shared_judge or PersonalizationRMEvaluator(
             attribute=attr,
             device=args.device,
             rm_batch_size=args.rm_batch_size,
-            model_path=args.armorm_path,
+            model_path=staged_weights(args.armorm_path),
         )
+        if shared_judge is not None and shared_judge.attribute != attr:
+            raise ValueError("Cannot share a judge across attributes")
         qs = [Question(r["id"], r["query"]) for r in gen_rows]
         ans = {r["id"]: r["response"] for r in gen_rows}
-        (srows,) = evaluator.score_groups(make_score_rows(qs, ans))
+        rows = make_score_rows(qs, ans)
+        if home():
+            key = fingerprint([sha(run_dir/"eval_generations.jsonl"), attr, str(args.armorm_path),
+                               args.rm_batch_size,source_digest()])
+            from unittest.mock import patch
+            original = evaluator.batch_score
+            def cached_batch(messages):
+                require_gpu_guard(args.device, locked=True)
+                boundary()
+                part = run_dir / ".score" / key / (fingerprint(messages)+".json")
+                if not part.exists():
+                    progress(phase="score")
+                    scores = original(messages)
+                    if len(scores) != len(messages):
+                        raise ValueError("Incomplete RM batch")
+                    slot = CURRENT.get() if shared_judge is None else None
+                    with slot.cpu_phase("save_scores") if slot else nullcontext():
+                        write(part,scores)
+                        progress(batch_checkpoint=str(part.resolve()))
+                return read(part)
+            with patch.object(evaluator, "batch_score", cached_batch):
+                (srows,) = evaluator.score_groups(rows)
+        else:
+            (srows,) = evaluator.score_groups(rows)
         mean_if = float(summarize_scores(srows)["mean"])
         metrics["armorm_if_100"] = round(100.0 * mean_if, 2)
         metrics["armorm_if_raw"] = round(mean_if, 4)
         metrics["external_api_calls"] = 0
         del evaluator
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if shared_judge is None:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     out = {
         "backbone": gen_meta["backbone"],
@@ -480,12 +575,13 @@ def parse_args(argv=None):
     p.add_argument("--method", default=None)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--ckpt", default=None)
+    p.add_argument("--dev_manifest")
     p.add_argument("--armorm_path", default=DEFAULT_ARMORM_PATH)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--dtype", default="bfloat16")
     p.add_argument("--eval_batch_size", type=int, default=32)
     p.add_argument("--rm_batch_size", type=int, default=64)
-    p.add_argument("--max_new_tokens", type=int, default=256)
+    p.add_argument("--max_new_tokens", type=int, default=None)
     p.add_argument("--max_eval_samples", type=int, default=0)
     p.add_argument("--verify_merge_fp32", action="store_true")
     p.add_argument("--bench_latency", action="store_true")
@@ -503,7 +599,11 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> None:
-    evaluate_run(parse_args(argv))
+    args = parse_args(argv)
+    boundary()
+    progress(phase="evaluation", output=str(Path(args.run_dir).resolve()))
+    with GpuSlot(args.device) if home() and not args.device.startswith("cpu") else nullcontext():
+        evaluate_run(args)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from pref_sdpo.user_sim import UserSimulatorClient
 
 
 STREAMS = ("hs2_creative", "hs2_concise", "hs2_creative_concise", "hs2_formal_concise")
-METHODS = ("base", "pref_sdpo", "online_icl", "teacher_sft", "online_dpo", "hyp_reflect", "grasp_rtv")
+METHODS = ("base", "pref_sdpo", "online_icl", "teacher_sft", "online_dpo", "grasp_rtv")
 SIM_MODEL = "openai/gpt-6.1-sol"
 JUDGE_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 OUTPUTS = Path("outputs/pref_sdpo_main")
@@ -51,8 +51,9 @@ class HelpSteerAudit:
     profile_mismatches: list[str] = field(default_factory=list)
 
     def report(self):
+        total_units = len(STREAMS) * len(METHODS)
         lines = [
-            f"已核查 {len(self.scores)}/28 个单元。训练汇总记录 API 成功响应 {self.external_calls} 次、缓存命中 {self.cache_hits} 次。",
+            f"已核查 {len(self.scores)}/{total_units} 个单元。训练汇总记录 API 成功响应 {self.external_calls} 次、缓存命中 {self.cache_hits} 次。",
             f"按交互记录离线复验缓存 {self.replayed} 条，解析异常 {self.parse_failures} 条。",
             "",
             "| 属性流 | 方法 | ArmoRM IF × 100 | EOS |",
@@ -74,13 +75,13 @@ def replay_feedback(sim: UserSimulatorClient, method: str, row: dict, attribute:
     return sim.simulate_helpsteer_critique(row["query"], answers[0], attribute), row["critique_comment"]
 
 
-def audit_helpsteer(seed: int) -> HelpSteerAudit:
+def audit_helpsteer(seed: int, expected_rounds: int | None = None) -> HelpSteerAudit:
     audit = HelpSteerAudit()
     sim = CachedSimulator(api_mode="openai_compat", model=SIM_MODEL, cache_dir=CACHE)
     for dataset in STREAMS:
         split = load_helpsteer2_split(dataset, seed)
         expected_eval = [(row["id"], row["query"]) for row in split["test"]]
-        expected_train = [row["query"] for row in split["train"]]
+        full_train = [row["query"] for row in split["train"]]
         base_tokens = None
         base_mean = None
         pref = None
@@ -122,7 +123,11 @@ def audit_helpsteer(seed: int) -> HelpSteerAudit:
                                        or any(row["eval_prompt"] != row["query"] for row in rows)):
                     raise ValueError("零偏好提示或 Base 提示 token 契约异常")
 
-                if train["rounds_completed"] != (0 if method == "base" else 100):
+                rounds_expected = int(
+                    expected_rounds if expected_rounds is not None else (train.get("config") or {}).get("max_rounds", 50)
+                )
+                expected_train = full_train[:rounds_expected]
+                if train["rounds_completed"] != (0 if method == "base" else rounds_expected):
                     raise ValueError("训练轮数不完整")
                 if is_parametric_method(method) and not Path(train["checkpoint_path"]).is_file():
                     raise ValueError("LoRA 检查点缺失")
@@ -140,7 +145,7 @@ def audit_helpsteer(seed: int) -> HelpSteerAudit:
                     memory = read_json(directory / "checkpoints/resume_state.json")["memory"]
                     axes = ", ".join(f"{axis}/{polarity}" for axis, polarity in infer_rule_axes(train["final_rubric"]))
                     audit.diagnostics.append(
-                        f"{dataset} 的 Pref-SDPO 有 {nonempty}/100 条非空批评、{len(compiled)} 条编译记录，"
+                        f"{dataset} 的 Pref-SDPO 有 {nonempty}/{rounds_expected} 条非空批评、{len(compiled)} 条编译记录，"
                         f"记忆保留 {len(memory['all_comments'])} 条抽取规则和 {len(memory['ltm'])} 条长期槽位，"
                         f"终态准则覆盖 {axes or '无可识别轴'}。末次探针 M_adv={final.get('m_adv')}、"
                         f"M_ent={final.get('m_ent')}、M_ctrl={final.get('m_ctrl')}。"
@@ -167,6 +172,13 @@ def audit_helpsteer(seed: int) -> HelpSteerAudit:
                     for row in interactions:
                         if any(not response.strip() for response in row["student_rollouts"]):
                             raise ValueError(f"第 {row['round']} 轮出现空训练生成")
+                        if (
+                            row.get("teacher_rollouts")
+                            and row.get("active_rubric_hash") is not None
+                            and row.get("teacher_rubric_hash") is not None
+                            and row["teacher_rubric_hash"] != row["active_rubric_hash"]
+                        ):
+                            raise ValueError(f"第 {row['round']} 轮教师轨迹版本与生效档案不一致")
                         before = sim.parse_failures
                         replayed, used = replay_feedback(sim, method, row, split["attribute"])
                         if sim.parse_failures != before:

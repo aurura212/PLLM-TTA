@@ -49,16 +49,54 @@ def _discrete_kl(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return terms.sum(dim=-1)
 
 
-def topk_mixture_jsd(
+def token_jsd(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
     topk: int = 100,
 ) -> torch.Tensor:
-    """Mean Top-K mixture JSD in float32 (exact 0 when student_logits == teacher_logits)."""
+    """Per-token Top-K mixture JSD in float32 (exact 0 when student_logits == teacher_logits)."""
     p_dist, q_dist = _topk_mixture_distributions(student_logits, teacher_logits, topk=topk)
     m_dist = 0.5 * (p_dist + q_dist)
     jsd = 0.5 * _discrete_kl(p_dist, m_dist) + 0.5 * _discrete_kl(q_dist, m_dist)
-    return jsd.clamp_min(0.0).mean()
+    return jsd.clamp_min(0.0)
+
+
+def topk_mixture_jsd(student_logits, teacher_logits, topk=100):
+    return token_jsd(student_logits, teacher_logits.detach(), topk).mean()
+
+
+@torch.no_grad()
+def disagreement_weights(teacher, reference, topk=100, alpha=0.5, shuffle_seed=None):
+    d = token_jsd(teacher, reference, topk)
+    raw = (1 + alpha * d / (d.mean() + 1e-8)).clamp_max(3)
+    weights = raw / raw.mean()
+    if shuffle_seed is not None:
+        generator = torch.Generator().manual_seed(shuffle_seed)
+        weights = weights[torch.randperm(weights.numel(), generator=generator).to(weights.device)]
+    return weights, d
+
+
+def distillation_jsd(student, teacher, reference, *, topk, weighting, seed, diagnostics=None):
+    if weighting == "uniform" and diagnostics is None:
+        return topk_mixture_jsd(student, teacher, topk)
+    if weighting not in ("uniform", "disagreement", "shuffled"):
+        raise ValueError("Unknown weighting")
+    weights, d = disagreement_weights(teacher, reference, topk,
+                                      alpha=0 if weighting == "uniform" else 0.5,
+                                      shuffle_seed=seed if weighting == "shuffled" else None)
+    js = token_jsd(student, teacher.detach(), topk)
+    if diagnostics is not None:
+        ix = d.topk(max(1, math.ceil(d.numel() / 10))).indices
+        def share(x):
+            return float(x[ix].sum() / x.sum().clamp_min(1e-12))
+        with torch.no_grad():
+            diagnostics.update(teacher_base_js=float(d.mean()), student_teacher_js=float(js.mean()),
+                               top_decile_js_share=share(js))
+        def log_gradient(grad):
+            diagnostics["top_decile_logit_grad_share"] = share(grad.float().norm(dim=-1))
+        if student.requires_grad:
+            student.register_hook(log_gradient)
+    return (weights * js).mean()
 
 
 def topk_kl_anchor(

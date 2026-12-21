@@ -42,6 +42,8 @@ class LoRALinear(nn.Module):
         self.enabled = True
         self.merged = False
         self._orig_weight: torch.Tensor | None = None
+        self._batch_A: torch.Tensor | None = None
+        self._batch_B: torch.Tensor | None = None
         self.dropout = nn.Dropout(p=dropout) if dropout > 0 else nn.Identity()
 
         for param in self.base_layer.parameters():
@@ -86,6 +88,15 @@ class LoRALinear(nn.Module):
         base_out = self.base_layer(x)
         if not self.enabled or self.merged:
             return base_out
+        if self._batch_A is not None and self._batch_B is not None:
+            if x.ndim != 3 or x.shape[0] != self._batch_A.shape[0]:
+                raise ValueError(
+                    f"Batched LoRA expected 3D input with batch={self._batch_A.shape[0]}, got {tuple(x.shape)}"
+                )
+            dropped = self.dropout(x).to(self._batch_A.dtype)
+            hidden = torch.bmm(dropped, self._batch_A.transpose(1, 2))
+            delta = torch.bmm(hidden, self._batch_B.transpose(1, 2))
+            return base_out + delta.to(base_out.dtype) * self.scaling
         dropped = self.dropout(x)
         delta = F.linear(F.linear(dropped.to(self.lora_A.dtype), self.lora_A), self.lora_B)
         return base_out + delta.to(base_out.dtype) * self.scaling
@@ -226,6 +237,99 @@ def load_lora_checkpoint(model: nn.Module, path: str | Path) -> dict[str, Any]:
         return dict(payload.get("metadata", {}))
     load_lora_state_dict(model, payload)
     return {}
+
+
+def create_lora_parameter_dict(
+    model: nn.Module,
+) -> dict[str, tuple[nn.Parameter, nn.Parameter]]:
+    """Allocate a fresh set of float32 LoRA parameter pairs matching the model's LoRALinear modules."""
+    params: dict[str, tuple[nn.Parameter, nn.Parameter]] = {}
+    for name, module in iter_lora_modules(model):
+        device = module.base_layer.weight.device
+        a_param = nn.Parameter(
+            torch.empty(module.r, module.base_layer.in_features, device=device, dtype=torch.float32)
+        )
+        b_param = nn.Parameter(
+            torch.zeros(module.base_layer.out_features, module.r, device=device, dtype=torch.float32)
+        )
+        nn.init.kaiming_uniform_(a_param, a=math.sqrt(5))
+        params[name] = (a_param, b_param)
+    return params
+
+
+def bind_lora_parameters(
+    model: nn.Module,
+    param_dict: dict[str, tuple[nn.Parameter, nn.Parameter]],
+) -> list[nn.Parameter]:
+    """Zero-copy pointer swap of active LoRA parameters on every LoRALinear module."""
+    bound: list[nn.Parameter] = []
+    for name, module in iter_lora_modules(model):
+        if module.merged:
+            raise RuntimeError("Cannot bind LoRA parameters while weights are merged")
+        if name not in param_dict:
+            raise KeyError(f"Missing LoRA parameter pair for module {name}")
+        a_param, b_param = param_dict[name]
+        module.lora_A = a_param
+        module.lora_B = b_param
+        bound.extend((a_param, b_param))
+    return bound
+
+
+def param_dict_to_state_dict(
+    param_dict: dict[str, tuple[nn.Parameter, nn.Parameter]],
+) -> dict[str, torch.Tensor]:
+    """Snapshot a slot's LoRA parameter dict to CPU tensors."""
+    state: dict[str, torch.Tensor] = {}
+    for name, (a_param, b_param) in param_dict.items():
+        state[f"{name}.lora_A"] = a_param.detach().cpu().clone()
+        state[f"{name}.lora_B"] = b_param.detach().cpu().clone()
+    return state
+
+
+def load_state_dict_into_param_dict(
+    param_dict: dict[str, tuple[nn.Parameter, nn.Parameter]],
+    state: dict[str, torch.Tensor],
+) -> None:
+    """Restore saved CPU LoRA tensors into an existing slot parameter dict."""
+    expected: set[str] = set()
+    for name, (a_param, b_param) in param_dict.items():
+        key_a = f"{name}.lora_A"
+        key_b = f"{name}.lora_B"
+        if key_a not in state or key_b not in state:
+            raise KeyError(f"Missing LoRA weights for module {name}")
+        with torch.no_grad():
+            a_param.copy_(state[key_a].to(device=a_param.device, dtype=a_param.dtype))
+            b_param.copy_(state[key_b].to(device=b_param.device, dtype=b_param.dtype))
+        expected.add(key_a)
+        expected.add(key_b)
+    unexpected = set(state) - expected
+    if unexpected:
+        raise KeyError(f"Unexpected LoRA keys in checkpoint: {sorted(unexpected)[:5]}")
+
+
+@contextmanager
+def batch_lora_adapters(
+    model: nn.Module,
+    param_dicts: Sequence[dict[str, tuple[nn.Parameter, nn.Parameter]]],
+):
+    """Enable batched multi-adapter bmm forward pass across B independent slots."""
+    if not param_dicts:
+        raise ValueError("param_dicts must be non-empty")
+    modules = list(iter_lora_modules(model))
+    if any(module.merged for _, module in modules):
+        raise RuntimeError("Cannot use batch_lora_adapters while weights are merged")
+    prev_enabled = [module.enabled for _, module in modules]
+    for name, module in modules:
+        module.enabled = True
+        module._batch_A = torch.stack([d[name][0].detach() for d in param_dicts], dim=0)
+        module._batch_B = torch.stack([d[name][1].detach() for d in param_dicts], dim=0)
+    try:
+        yield
+    finally:
+        for (_, module), was_enabled in zip(modules, prev_enabled):
+            module._batch_A = None
+            module._batch_B = None
+            module.enabled = was_enabled
 
 
 @torch.no_grad()

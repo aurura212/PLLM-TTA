@@ -36,12 +36,12 @@ COMPILER_USER_TEMPLATE = """Compile the user's preference memory below into an a
 {memory_block}
 {diagnostic_block}
 [Strict Constraints]
-1. Output strictly {min_rules} to {max_rules} concise English bullet points, formatted as plain dash bullets.
-2. Keep each bullet short and direct; NEVER mention profile length limits or token counts in any rule.
+1. Write strictly {min_rules} to {max_rules} concise English guideline lines, each starting with "- ".
+2. Keep each guideline short and direct; NEVER mention profile length limits or token counts in any rule.
 3. Every rule MUST be 100% topic-agnostic: NEVER include specific topic nouns (e.g., travel, recipes, hotels, safety tips, workouts).
-4. Preserve ALL active core dimensions and retain concrete behavioral cues from Behavioral Evidence (such as sentence counts, stopping rules, or list formatting).{dual_mode_clause}
+4. Preserve ALL active core dimensions and retain concrete behavioral cues actually present in Behavioral Evidence (such as tone, framing, formatting, or stopping cues); NEVER invent word/sentence counts or list formats not supported by the memory.
 5. On factual or objective questions, remain accurate and never fabricate brands, names, or facts.
-6. Output ONLY the bullet lines with no title, preamble, or explanation."""
+6. Output ONLY the guideline lines with no title, preamble, or explanation."""
 
 REVISION_SYSTEM_PROMPT = (
     "You minimally revise an assistant draft so it satisfies a single user critique while staying faithful to the prompt."
@@ -61,7 +61,8 @@ Output ONLY the revised response:"""
 
 _BULLET_RE = re.compile(r"^\s*(?:[-*•]+|\d+[.)])\s+(.*\S)\s*$")
 _META_PROMPT_LEAK_RE = re.compile(
-    r"(?:under\s+65\s+words|entire\s+profile|starting\s+with\s+[\"']-[\"']|avoiding\s+bullet\s+counts)",
+    r"(?:under\s+65\s+words|entire\s+profile|starting\s+with\s+[\"']?-[\"']?|avoiding\s+bullet\s+counts|"
+    r"plain\s+dash\s+bullets|concise\s+english\s+(?:bullet|guideline)|behavioral\s+evidence|topic-agnostic)",
     re.IGNORECASE,
 )
 _META_PREFIXES = (
@@ -191,6 +192,8 @@ class DistillabilityCompiler:
         min_concise_eos_rate: float = 0.25,
         max_probe_items: int = 16,
         max_dist_queries: int = 4,
+        probe_tokens: int = 160,
+        smooth_gates: bool = False,
     ) -> None:
         self.num_candidates = max(1, int(num_candidates))
         self.rewrite_candidates = max(1, int(rewrite_candidates))
@@ -206,6 +209,10 @@ class DistillabilityCompiler:
         self.min_concise_eos_rate = float(min_concise_eos_rate)
         self.max_probe_items = int(max_probe_items)
         self.max_dist_queries = int(max_dist_queries)
+        self.probe_tokens = probe_tokens
+        self.smooth_gates = smooth_gates
+        self.previous_probe = {}
+        self.last_gate = {}
 
     def _generate_candidates(
         self,
@@ -226,22 +233,12 @@ class DistillabilityCompiler:
         else:
             cur_profile_str = (ctx.get("current_rubric") or "").strip() or "(None yet)"
 
-        dual_mode_clause = ""
-        if ctx.get("wants_formal") and ctx.get("wants_concise") and not ctx.get("wants_bullets"):
-            dual_mode_clause = (
-                " Dedicate one bullet explicitly to maintaining a polished, formal, professional tone using complete, "
-                "cohesive grammatical sentences in concise prose paragraphs (avoiding terse fragments or choppy bullet-point "
-                "answers), and a separate bullet to balanced conciseness (4-5 complete sentences, ~105-135 words, stopping "
-                "cleanly without filler)."
-            )
-
         user_prompt = COMPILER_USER_TEMPLATE.format(
             current_profile=cur_profile_str,
             memory_block="\n".join(f"{i}. {line}" for i, line in enumerate(ctx.get("compiler_lines", []), start=1)),
             diagnostic_block=diag_block,
             min_rules=eff_min,
             max_rules=self.max_rules,
-            dual_mode_clause=dual_mode_clause,
         )
 
         if cand_generator_fn is not None:
@@ -576,7 +573,7 @@ class DistillabilityCompiler:
         bullet_rate = 0.0
         c_dist = 0.85
         sample_queries = list(probe_queries[-self.max_dist_queries :])
-        if sample_queries and (ctx.get("wants_concise") or ctx.get("wants_bullets") or ctx.get("wants_formal")):
+        if sample_queries and (ctx.get("wants_concise") or ctx.get("wants_bullets")):
             prompts = [
                 apply_chat_template_safe(
                     tokenizer,
@@ -596,7 +593,7 @@ class DistillabilityCompiler:
             was_training = model.training
             model.eval()
             try:
-                probe_max_new = 180 if ctx.get("wants_formal") else 128
+                probe_max_new = self.probe_tokens
                 encoded = tokenizer(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
                 p_width = encoded["input_ids"].shape[1]
                 with disable_lora(model), torch.inference_mode():
@@ -611,36 +608,25 @@ class DistillabilityCompiler:
                 stops = 0
                 word_counts: list[int] = []
                 bullet_hits = 0
-                texts: list[str] = []
                 for seq in gen[:, p_width:]:
                     ids = seq.tolist()
                     if tokenizer.eos_token_id is not None and tokenizer.eos_token_id in ids:
                         stops += 1
                     txt = tokenizer.decode(seq, skip_special_tokens=True).strip()
-                    texts.append(txt)
                     word_counts.append(len(txt.split()))
                     if re.search(r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+", txt):
                         bullet_hits += 1
                 eos_rate = stops / len(sample_queries)
                 mean_words = sum(word_counts) / len(word_counts)
                 bullet_rate = bullet_hits / len(sample_queries)
-                if ctx.get("wants_concise"):
-                    if ctx.get("wants_formal") and not ctx.get("wants_bullets"):
-                        # Reward early stopping while preserving full formal sentences (>=100 words) and prose paragraphs
-                        formal_len_health = (
-                            1.0
-                            if 100.0 <= mean_words <= 145.0
-                            else max(0.0, 1.0 - abs(mean_words - 120.0) / 120.0)
-                        )
-                        prose_health = 1.0 - bullet_rate
-                        c_dist = 0.35 * eos_rate + 0.40 * formal_len_health + 0.25 * prose_health
-                    else:
-                        len_health = max(0.0, min(1.0, (160.0 - mean_words) / 80.0))
-                        c_dist = 0.70 * eos_rate + 0.30 * len_health
+                if ctx.get("wants_concise") and ctx.get("wants_bullets"):
+                    c_dist = 0.5 * eos_rate + 0.5 * bullet_rate
+                elif ctx.get("wants_concise"):
+                    c_dist = float(eos_rate)
                 elif ctx.get("wants_bullets"):
-                    c_dist = bullet_rate
+                    c_dist = float(bullet_rate)
                 else:
-                    c_dist = 0.5 + 0.5 * min(1.0, mean_words / 80.0)
+                    c_dist = 0.85
             finally:
                 tokenizer.padding_side = prev_side
                 if was_training:
@@ -662,6 +648,17 @@ class DistillabilityCompiler:
             "has_pairs": bool(probe_pairs),
         }
 
+    def _evaluate_gate(self, candidate, ctx, n):
+        probe = candidate["probe"]
+        candidate["raw_failed"] = self._check_gates(probe, ctx)[1]
+        candidate["raw_probe"] = {k: probe[k] for k in ("teacher_eos_rate", "c_dist")}
+        old = self.previous_probe
+        if self.smooth_gates and n and old.get("rubric") == candidate["rubric"]:
+            for k in ("teacher_eos_rate", "c_dist"):
+                probe[k] = (probe[k] * n + old[k] * old["n"]) / (n + old["n"])
+            probe["m_ctrl"] = 0.5 * (probe["c_sem"] + probe["c_dist"])
+        return self._check_gates(probe, ctx)
+
     def _check_gates(self, probe: dict[str, Any], ctx: dict[str, Any]) -> tuple[bool, list[str], list[str]]:
         failed: list[str] = []
         diags: list[str] = []
@@ -682,22 +679,13 @@ class DistillabilityCompiler:
             diags.append(
                 f"[Diagnostic] Missing core dimension (C_sem_min={probe['c_sem_min']:.3f} < {self.theta_cov}): \"{missing[0]}\". Explicitly retain this requirement."
             )
-        if ctx.get("wants_concise"):
-            if probe["teacher_eos_rate"] < self.min_concise_eos_rate:
-                failed.append("eos_rate<0.25")
-                diags.append(
-                    f"[Diagnostic] Rule set fails to trigger early stopping (teacher eos_rate={probe['teacher_eos_rate']:.2f}). Add explicit sentence-count limits (e.g., 3-4 sentences) and direct stopping."
-                )
-            if ctx.get("wants_formal") and not ctx.get("wants_bullets") and probe["teacher_mean_words"] < 90.0:
-                failed.append("formal_over_truncation")
-                diags.append(
-                    f"[Diagnostic] Rules over-truncated formal output (mean_words={probe['teacher_mean_words']:.1f} < 90). Remove terse bullet/word caps; require a polished, formal, professional tone written in 4-5 complete, cohesive grammatical sentences (~105-135 words)."
-                )
-            if ctx.get("wants_formal") and not ctx.get("wants_bullets") and probe.get("teacher_bullet_rate", 0.0) > 0.50:
-                failed.append("formal_bullet_fragmentation")
-                diags.append(
-                    f"[Diagnostic] Rules produced fragmented bullet lists (bullet_rate={probe['teacher_bullet_rate']:.2f}) that degrade formal register. Remove bullet-list directives and require cohesive, polished formal prose paragraphs of 4-5 complete sentences (~105-135 words)."
-                )
+        if ctx.get("wants_concise") and probe["teacher_eos_rate"] < self.min_concise_eos_rate:
+            failed.append("eos_rate<0.25")
+            diags.append(
+                f"[Diagnostic] Rule set fails to trigger early stopping (teacher eos_rate={probe['teacher_eos_rate']:.2f}). "
+                "Make the conciseness and direct stopping guidance more actionable using cues from the user's feedback, "
+                "without inventing unsupported numerical limits."
+            )
         return len(failed) == 0, failed, diags
 
     def _score_pool(self, candidates: list[dict[str, Any]]) -> None:
@@ -731,7 +719,27 @@ class DistillabilityCompiler:
         probe_fn=None,
     ) -> CompiledRubricResult:
         """Compile K=4 candidates, evaluate 3D probes, run 1-round diagnostic rewrite if gated, or fall back."""
+        from pref_sdpo.evidence import supported
+        from pref_sdpo.memory import infer_all_dimensions
         ctx = memory.build_compiler_context()
+        self.last_gate = {}
+        evidence = " ".join(ctx["core_rules"] + ctx["supporting_rules"] + ctx["evidence_phrases"])
+        from pref_sdpo.semantics import active, validate
+        strict = getattr(memory, "strict_semantics", False)
+        self.semantic_audit = []
+        sources = active(memory.semantic_sources) if strict else []
+        if strict:
+            ctx["compiler_lines"] = list(dict.fromkeys(r["text"] for r in sources))[-self.max_rules:]
+        def allowed(c, stage="candidate"):
+            if strict:
+                return validate(c["rubric"], sources, "incumbent" if c.get("is_incumbent") else stage,
+                                self.semantic_audit)
+            if not memory.evidence_guard:
+                return True
+            if c.get("is_incumbent") and c["rubric"] == memory.current_rubric:
+                return True
+            return bool(evidence) and supported(c["rubric"], evidence, infer_all_dimensions)
+
         probe_pairs = self._prepare_probe_pairs(model, tokenizer, model_family, probe_buffer, probe_fn=probe_fn)
         probe_queries = [str(item.get("query") or "").strip() for item in probe_buffer if item.get("query")]
         ref_cache: dict[tuple[str, str], tuple[torch.Tensor, list[int]]] = {}
@@ -766,6 +774,8 @@ class DistillabilityCompiler:
                         {"rubric": inc_fmt, "rules": inc_rules, "reason": "incumbent", "is_incumbent": True}
                     )
 
+        candidates = [c for c in candidates if allowed(c)]
+        probe_count = min(len(probe_queries), self.max_dist_queries)
         incumbent_bonus = 0.15 if not getattr(memory, "ltm_dirty", False) else 0.0
 
         def _select_best(pool: list[dict[str, Any]]) -> dict[str, Any]:
@@ -773,11 +783,20 @@ class DistillabilityCompiler:
                 pool,
                 key=lambda c: (
                     1 if c["passed_gates"] else 0,
+                    -len(c.get("failed_gates") or ()),
+                    1 if (c.get("is_incumbent") and not c["passed_gates"] and not getattr(memory, "ltm_dirty", False)) else 0,
                     c["s_distill"] + (incumbent_bonus if (c.get("is_incumbent") and c["passed_gates"]) else 0.0),
                 ),
             )
 
         did_rewrite = False
+        if strict and not candidates and sources:
+            did_rewrite = True
+            rewrite = self._generate_candidates(model, tokenizer, model_family, ctx,
+                num_cands=self.rewrite_candidates,
+                diagnostics=["Preserve the evidence exactly, including bounds, units, scope and polarity."],
+                cand_generator_fn=cand_generator_fn)
+            candidates = [c for c in rewrite if allowed(c, "rewrite")]
         if candidates:
             for c in candidates:
                 c["probe"] = self._probe_candidate(
@@ -792,7 +811,7 @@ class DistillabilityCompiler:
                     ref_cache,
                     probe_fn=probe_fn,
                 )
-                passed, failed, diags = self._check_gates(c["probe"], ctx)
+                passed, failed, diags = self._evaluate_gate(c, ctx, probe_count)
                 c["passed_gates"] = passed
                 c["failed_gates"] = failed
                 c["diagnostics"] = diags
@@ -800,7 +819,7 @@ class DistillabilityCompiler:
             self._score_pool(candidates)
             best = _select_best(candidates)
 
-            if not best["passed_gates"]:
+            if not best["passed_gates"] and not did_rewrite:
                 did_rewrite = True
                 rw_cands = self._generate_candidates(
                     model,
@@ -811,6 +830,7 @@ class DistillabilityCompiler:
                     diagnostics=best["diagnostics"],
                     cand_generator_fn=cand_generator_fn,
                 )
+                rw_cands = [c for c in rw_cands if allowed(c, "rewrite")]
                 for c in rw_cands:
                     c["probe"] = self._probe_candidate(
                         model,
@@ -824,7 +844,7 @@ class DistillabilityCompiler:
                         ref_cache,
                         probe_fn=probe_fn,
                     )
-                    passed, failed, diags = self._check_gates(c["probe"], ctx)
+                    passed, failed, diags = self._evaluate_gate(c, ctx, probe_count)
                     c["passed_gates"] = passed
                     c["failed_gates"] = failed
                     c["diagnostics"] = diags
@@ -836,7 +856,13 @@ class DistillabilityCompiler:
                 num_total = len(candidates)
 
             p = best["probe"]
-            conf = max(0.25, min(1.0, 0.45 + 0.35 * p["m_ctrl"] + (0.20 if best["passed_gates"] else 0.0)))
+            self.previous_probe = dict(best["raw_probe"], rubric=best["rubric"], n=probe_count)
+            self.last_gate = dict(raw_failed=best["raw_failed"], raw=best["raw_probe"],
+                                  applied_eos=p["teacher_eos_rate"])
+            if best["passed_gates"]:
+                conf = max(0.45, min(1.0, 0.65 + 0.35 * p["m_ctrl"]))
+            else:
+                conf = max(0.20, min(0.45, 0.20 + 0.25 * p["m_ctrl"]))
             return CompiledRubricResult(
                 rubric_text=best["rubric"],
                 rules=best["rules"],
@@ -860,8 +886,21 @@ class DistillabilityCompiler:
 
         # Deterministic fallback to core rules / compiler lines
         fallback_items = ctx.get("core_rules") or ctx.get("compiler_lines") or ["Keep answers clear and helpful."]
+        self.previous_probe = {}
+        if memory.evidence_guard:
+            fallback_items = ctx.get("core_rules") or ctx.get("supporting_rules") or []
         fb_rules = [re.sub(r"^\[[^\]]+\]\s*", "", r).split("|")[0].strip() for r in fallback_items[: self.max_rules]]
         fb_text = "\n".join(f"- {r}" for r in fb_rules if r)
+        if strict:
+            ordered = sorted(reversed(sources), key=lambda r: not bool(r["facts"]))
+            snippets = list(dict.fromkeys(r["text"] for r in ordered))
+            selected = [s for i,s in enumerate(snippets) if not any(s in longer for longer in snippets[:i])]
+            fb_text, fb_rules, _ = parse_and_validate_rubric(
+                "\n".join("- "+s for s in selected[:self.max_rules]), tokenizer=tokenizer,
+                min_rules=1, max_rules=self.max_rules, max_tokens=self.max_tokens)
+            fb_text = fb_text or ""
+            if not validate(fb_text, sources, "fallback", self.semantic_audit):
+                fb_text, fb_rules = "", []
         return CompiledRubricResult(
             rubric_text=fb_text,
             rules=fb_rules,

@@ -4,6 +4,8 @@
 阅读 [实验规范](experiment_steps/EXPERIMENT_RULES.md)、[GPU Guard 运行手册](experiment_steps/Stage_M0b_gpu_guard/operations.md) 及当前阶段锁定的 01_instruction.md。先锁定指令，再写实验代码。新增实现与测试分别放在 pref_sdpo/ 与 tests/。保护基线、历史快照、正式评测数据和费用账本。**提交任何训练/压测作业前必须先检查磁盘容量与配额上限**（执行 `df -h /data /data2` 与 `du -sh /data/zhujiajun /data2/zhujiajun`，确保 **`/data/zhujiajun` ≤ `300G`**、**`/data2/zhujiajun` ≤ `3TB`**，且目标可用空间 `≥ 30 GB`、`≥ 2×` 预估新增 checkpoint/日志体积；不足或逼近配额时先清理临时压测 `*.pt` 或经确认的旧归档）。
 
 ## 实现与提交
+
+> 2026-12-22 / 2026-12-23 用户授权例外仅适用于本次 M1b 固定监督四组正式对照（`qwen2_hs2_fixed`）与沿用同常驻 8 槽引擎的 M1c 2×2 因子拆解（`qwen2_hs2_m1c`）。免除独立实卡事前验收和匹配证明要求，保留告警、正式提交入口、运行时监管、资源阈值、预算和质量门禁。
 - GPU 实验仅通过 `pref_sdpo.gpu_submit.submit_job` 提交。调用方传参数数组、已验收的负载标识及预算，不直接调用 sbatch、srun 或自行实现监控。严禁用 smoke 或 pilot 运行生产任务。
 - 使用 `gpu_scheduler.Task` 和 `schedule` 编排独立工作，保留方法依赖、用户、种子和在线顺序。CUDA 入口先调用 `require_gpu_guard`，实际加载和计算必须持有 `GpuSlot`。外部 API 使用 simulator_wait 释放锁，外部裁判只在 CPU 运行。禁止空算或占位显存。
 - 每 10 轮及安全暂停时原子保存完整断点，评测按批次可恢复。保留退出码 75、恢复清单和预算核验。暂停后必须人工确认，禁止自动续投或吞掉失败码。

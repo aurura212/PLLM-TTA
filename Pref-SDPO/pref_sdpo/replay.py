@@ -52,6 +52,7 @@ class ReplaySupport:
         self.source = source
         self.cache = {}
         self.schedule = {}
+        self.pending = None
         if source:
             with (source / "replay_audit.jsonl").open() as f:
                 for line in f:
@@ -117,6 +118,9 @@ class ReplaySupport:
                       teacher_rollout_hash=fingerprint(texts), key=key,
                       refresh_performed=bool(changed and not hit and rubric),
                       refresh_cache_hit=changed and hit, teacher_generation_tokens=tokens)
-        append_record(self.folder / "replay_audit.jsonl", record)
+        if self.pending is not None:
+            self.pending.append(record)
+        else:
+            append_record(self.folder / "replay_audit.jsonl", record)
         return dict(item, teacher_rollouts=texts, teacher_rubric_hash=version,
                     active_rubric=rubric, active_rubric_hash=version), rubric, target["confidence_weight"]

@@ -407,6 +407,7 @@ def _compute_slot_loss_from_logits(
     jsd_scale: float,
     weighting: str,
     diagnostics: list | None,
+    task_kl_scope: str = "all",
 ) -> tuple[torch.Tensor, dict[str, float]]:
     kind = spec["kind"]
     if kind == "online_dpo":
@@ -443,43 +444,57 @@ def _compute_slot_loss_from_logits(
         return l_dist + beta_kl * l_kl, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
 
     # pref_sdpo
+    if task_kl_scope not in ("all", "teacher_only"):
+        raise ValueError(f"Unsupported task_kl_scope={task_kl_scope!r}")
     n_stu = spec["stu_count"]
+    w_tea = float(min(1.0, max(0.0, teacher_support_weight)))
+    skip_stu_jsd = n_stu > 0 and spec.get("tea_count", 0) > 0 and w_tea >= 1.0
     stu_jsd: list[torch.Tensor] = []
     tea_jsd: list[torch.Tensor] = []
-    kl_terms: list[torch.Tensor] = []
+    stu_kl: list[torch.Tensor] = []
+    tea_kl: list[torch.Tensor] = []
     for pos, (p, t, r, s_al) in enumerate(zip(pol_logits, tea_logits, ref_logits, spec["pol_als"])):
         is_tea = pos >= n_stu
-        info = {"support": "teacher" if is_tea else "student"} if diagnostics is not None else None
-        jsd = distillation_jsd(
-            p,
-            t,
-            r,
-            topk=topk,
-            weighting=weighting,
-            seed=spec["weight_seed"] + int(is_tea),
-            diagnostics=info,
-        )
-        if info is not None:
-            with torch.no_grad():
-                info["logprob_gain"] = float(
-                    sequence_mean_logprob(p, s_al["response_ids"])
-                    - sequence_mean_logprob(r, s_al["response_ids"])
-                )
-            diagnostics.append(info)
-        (tea_jsd if is_tea else stu_jsd).append(jsd)
-        kl_terms.append(topk_kl_anchor(p, r, topk=topk))
+        if is_tea or not skip_stu_jsd:
+            info = {"support": "teacher" if is_tea else "student"} if diagnostics is not None else None
+            jsd = distillation_jsd(
+                p,
+                t,
+                r,
+                topk=topk,
+                weighting=weighting,
+                seed=spec["weight_seed"] + int(is_tea),
+                diagnostics=info,
+            )
+            if info is not None:
+                with torch.no_grad():
+                    info["logprob_gain"] = float(
+                        sequence_mean_logprob(p, s_al["response_ids"])
+                        - sequence_mean_logprob(r, s_al["response_ids"])
+                    )
+                diagnostics.append(info)
+            (tea_jsd if is_tea else stu_jsd).append(jsd)
+        if task_kl_scope == "all" or is_tea:
+            (tea_kl if is_tea else stu_kl).append(topk_kl_anchor(p, r, topk=topk))
 
     if stu_jsd and tea_jsd:
-        w_tea = float(min(1.0, max(0.0, teacher_support_weight)))
         l_sdpo = (1.0 - w_tea) * torch.stack(stu_jsd).mean() + w_tea * torch.stack(tea_jsd).mean()
     elif stu_jsd:
         l_sdpo = torch.stack(stu_jsd).mean()
     else:
         l_sdpo = torch.stack(tea_jsd).mean()
 
+    kl_terms = tea_kl if task_kl_scope == "teacher_only" else (stu_kl + tea_kl)
     l_kl = torch.stack(kl_terms).mean()
     total = float(jsd_scale) * float(spec["confidence"]) * l_sdpo + beta_kl * l_kl
-    return total, {"loss_distill": float(l_sdpo.item()), "loss_kl": float(l_kl.item())}
+    return total, {
+        "loss_distill": float(l_sdpo.item()),
+        "loss_kl": float(l_kl.item()),
+        "loss_jsd_teacher": float(torch.stack(tea_jsd).mean().item()) if tea_jsd else 0.0,
+        "loss_jsd_student": float(torch.stack(stu_jsd).mean().item()) if stu_jsd else 0.0,
+        "loss_kl_teacher": float(torch.stack(tea_kl).mean().item()) if tea_kl else 0.0,
+        "loss_kl_student": float(torch.stack(stu_kl).mean().item()) if stu_kl else 0.0,
+    }
 
 
 def execute_batched_optimizer_step(
@@ -513,6 +528,7 @@ def execute_batched_optimizer_step(
     rng: random.Random | None = None,
     max_tokens_per_microbatch: int = 4096,
     max_seqs_per_microbatch: int = 16,
+    task_kl_scope: str = "all",
 ) -> tuple[bool, float, dict[str, Any], int]:
     """Execute one optimizer accumulation step across batch items using microbatched forward/backward."""
     require_gpu_guard(device, locked=True)
@@ -676,6 +692,7 @@ def execute_batched_optimizer_step(
                 jsd_scale=jsd_scale,
                 weighting=weighting,
                 diagnostics=diag,
+                task_kl_scope=task_kl_scope,
             )
             for key, val in details.items():
                 stats[key] = stats.get(key, 0.0) + val * scale

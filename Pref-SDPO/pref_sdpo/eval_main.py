@@ -81,7 +81,7 @@ def _generate_batch(
             require_gpu_guard(device, locked=True)
             chunk = user_texts[start : start + batch_size]
             boundary()
-            part = journal / f"{start}.json" if journal else None
+            part = journal / f"{start}.json" if (journal and len(user_texts) > batch_size) else None
             if part and part.exists():
                 old = read(part)
                 if old["start"] != start or len(old["answers"]) != len(chunk):
@@ -123,13 +123,18 @@ def _generate_batch(
                 pad_token_id=pad_id,
                 eos_token_id=eos_id,
             )
-            for seq in gen[:, p_width:]:
+            gen_slice = gen[:, p_width:]
+            if hasattr(tokenizer, "batch_decode"):
+                decoded = tokenizer.batch_decode(gen_slice, skip_special_tokens=True)
+            else:
+                decoded = [tokenizer.decode(s, skip_special_tokens=True) for s in gen_slice]
+            for seq, txt_raw in zip(gen_slice, decoded):
                 ids = seq.tolist()
                 hit_eos = bool(eos_id is not None and eos_id in ids)
                 if hit_eos:
                     stops += 1
                 eos_flags.append(hit_eos)
-                txt = tokenizer.decode(seq, skip_special_tokens=True).strip()
+                txt = txt_raw.strip()
                 if model_family == "qwen3":
                     try:
                         assert_no_thinking_leak(txt, ids, tokenizer)
@@ -261,6 +266,9 @@ def _generate_and_save(
     seed: int,
     shared_model=None,
     shared_items=None,
+    premerged: bool = False,
+    cached_source_digest: str | None = None,
+    ckpt_sha: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     require_gpu_guard(args.device,locked=True,backbone=backbone,dataset=dataset)
     rubric = str(train_summary.get("final_rubric") or "")
@@ -270,7 +278,7 @@ def _generate_and_save(
     parametric = is_parametric_method(method) and ckpt_path and Path(ckpt_path).is_file()
     if is_parametric_method(method) and not parametric:
         raise FileNotFoundError(f"Missing adapter for {method}")
-    if parametric:
+    if parametric and not premerged:
         if shared_model is None:
             inject_lora(model, r=8, alpha=16.0, dropout=0.0)
         load_lora_checkpoint(model, ckpt_path)
@@ -304,7 +312,7 @@ def _generate_and_save(
     if args.verify_merge_fp32 and parametric:
         merge_check = run_verify_merge(model, tokenizer, model_family, raw_queries, num_prompts=16, max_new_tokens=64)
 
-    if parametric:
+    if parametric and not premerged:
         merge_lora_fp32(model)
 
     use_mem = uses_memory_prompt(method)
@@ -320,8 +328,10 @@ def _generate_and_save(
     )
     extra = {}
     if home():
-        key = fingerprint([source_digest(), train_summary, eval_prompts, args.eval_batch_size,
-                           eff_max_new_tokens, args.dtype, sha(Path(ckpt_path)) if parametric else None])
+        digest = cached_source_digest if cached_source_digest is not None else source_digest()
+        c_sha = (ckpt_sha if ckpt_sha is not None else sha(Path(ckpt_path))) if parametric else None
+        key = fingerprint([digest, train_summary, eval_prompts, args.eval_batch_size,
+                           eff_max_new_tokens, args.dtype, c_sha])
         extra["journal"] = run_dir / ".generation" / key
     if shared_model is not None:
         extra["release_slot"] = False

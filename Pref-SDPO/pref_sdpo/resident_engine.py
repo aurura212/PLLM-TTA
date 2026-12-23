@@ -138,6 +138,7 @@ class UnitSpec:
     beta_kl: float = 0.015
     beta_anc: float = 0.03
     teacher_support_weight: float = 0.7
+    task_kl_scope: str = "all"
     jsd_scale: float = 2.0
     lora_r: int = 8
     lora_alpha: float = 16.0
@@ -496,7 +497,13 @@ def _open_slot_context(
     )
     identity = fingerprint([scope, {k: v for k, v in asdict(spec).items() if k != "needs"}, train_items, exclude_qs])
 
-    reusing_profile = bool(spec.reuse_profile_from) and spec.method in ("online_icl", "teacher_sft")
+    fixed = getattr(spec, "fixed_arm", "")
+    if fixed and not (v4 and spec.reuse_profile_from and spec.align_reused_profile
+                      and spec.offline_mock_sim and spec.replay_mode == "historical_aligned"
+                      and fixed in ("SFT", "Teacher", "Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL")
+                      and spec.method == ("teacher_sft" if fixed == "SFT" else "pref_sdpo")):
+        raise ValueError("Invalid frozen supervision protocol")
+    reusing_profile = bool(fixed) or (bool(spec.reuse_profile_from) and spec.method in ("online_icl", "teacher_sft"))
     reused_dir: Path | None = None
     reused_rubric = ""
     reused_schedule: list[str] | None = None
@@ -509,8 +516,8 @@ def _open_slot_context(
             expected_seed=spec.seed,
             expected_user=chosen_user if is_prelude else None,
         )
-        if spec.method == "teacher_sft" and spec.align_reused_profile:
-            if reused_rounds != len(train_items):
+        if (fixed or spec.method == "teacher_sft") and spec.align_reused_profile:
+            if reused_rounds != len(train_items) and not (fixed and reused_rounds >= len(train_items)):
                 raise ValueError("Reused profile must cover Teacher-SFT rounds")
             reused_schedule = _load_roundwise_rubrics(reused_dir, reused_rounds, reused_rubric)
             if v4:
@@ -670,6 +677,10 @@ def _open_slot_context(
                     raise ValueError("Teacher thinking leak")
                 return texts, sum(len(tokenizer.encode(t, add_special_tokens=False)) for t in texts)
 
+            if fixed:
+                # Historical cache keys include the producer digest. The new run
+                # identity above still includes the current source and input data.
+                scope[4] = spec.producer_digest
             ctx.support = ReplaySupport(out_dir, scope, spec.replay_mode, _refresh, ctx.reused_dir)
 
     _prepare_next_round(ctx)
@@ -708,11 +719,18 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
     ctx.round_teacher_rollouts = []
     ctx.round_rtv_passed = None
 
-    if ctx.spec.method == "teacher_sft" and ctx.reused_dir is not None:
+    fixed = getattr(ctx.spec, "fixed_arm", "")
+    if fixed and not ctx.source_rows:
+        raise ValueError("Missing fixed supervision")
+    if (fixed or ctx.spec.method == "teacher_sft") and ctx.reused_dir is not None:
         if ctx.source_rows:
             src_row = ctx.source_rows[idx - 1]
             if src_row["query"] != query or src_row["teacher_rubric_hash"] != _rubric_hash(ctx.current_rubric):
                 raise ValueError("SFT source mismatch")
+            if fixed in ("Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL"):
+                ctx.round_student_rollouts = list(src_row["student_rollouts"])
+                if len(ctx.round_student_rollouts) != 1 or not ctx.round_student_rollouts[0].strip():
+                    raise ValueError("Missing fixed student trajectory")
             ctx.round_teacher_rollouts = list(src_row["teacher_rollouts"])
             ctx.confidence_weight = float(src_row["confidence_weight"])
             ctx.phase = "need_update"
@@ -1520,6 +1538,9 @@ def run_resident_queue(
                 # 5) Batched optimizer update for ready slots
                 upd_slots = [c for c in active_slots if c.phase == "need_update"]
                 for c in upd_slots:
+                    fixed_start = time.monotonic()
+                    if getattr(c.spec, "fixed_arm", ""):
+                        c.support.pending = []
                     sample_record: dict[str, Any] = {
                         "round": c.round_idx,
                         "query": c.round_query,
@@ -1586,6 +1607,7 @@ def run_resident_queue(
                                 rng=c.rng,
                                 max_tokens_per_microbatch=mb_tok_limit,
                                 max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
+                                task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
                             )
                             c.nan_count += nan_delta
                             if did_backward:
@@ -1615,6 +1637,12 @@ def run_resident_queue(
                     with (c.out_dir / "interactions.jsonl").open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
 
+                    if getattr(c.spec, "fixed_arm", ""):
+                        with (c.out_dir / "replay_audit.jsonl").open("a") as log:
+                            for row in c.support.pending:
+                                print(json.dumps(row, allow_nan=False), file=log)
+                        c.support.pending = None
+                        print(f"[fixed] {c.spec.unit_id} R{c.round_idx} steps={c.actual_steps} wall={time.monotonic()-fixed_start:.3f}", flush=True)
                     pause = draining()
                     finish = observation_complete()
                     drill = (

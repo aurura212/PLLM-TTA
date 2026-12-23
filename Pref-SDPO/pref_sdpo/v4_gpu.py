@@ -1,7 +1,11 @@
 """Stream-local V4 evaluation with one generation model and one sequential judge load."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
+import hashlib
+import io
+from pathlib import Path
 import time
 
 import torch
@@ -9,8 +13,9 @@ import torch
 from pref_sdpo import eval_main as ev
 from pref_sdpo.gpu_slot import GpuSlot, staged_weights
 from pref_sdpo.gpu_guard import boundary, progress, require_gpu_guard
-from pref_sdpo.lora import disable_lora, unmerge_lora
+from pref_sdpo.lora import disable_lora, iter_lora_modules, load_lora_state_dict, unmerge_lora
 from pref_sdpo.m1_gate import read_json, read_jsonl
+from pref_sdpo.replay import source_digest
 from pref_sdpo.v4_audit import MANIFEST, load_dev, write_json as write_json
 
 
@@ -37,7 +42,15 @@ def valid_generation(folder, train, expected):
         return False
 
 
-def generate_jobs(jobs, items, *, shared=None):
+def _load_ckpt_with_sha(ckpt_path: str | Path) -> tuple[dict, str]:
+    raw = Path(ckpt_path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    payload = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    state = payload["lora_state_dict"] if isinstance(payload, dict) and "lora_state_dict" in payload else payload
+    return state, digest
+
+
+def generate_jobs(jobs, items, *, shared=None, gpu_base_cache=None, cached_source_digest=None):
     if not jobs:
         return
     first = jobs[0][1]
@@ -46,19 +59,64 @@ def generate_jobs(jobs, items, *, shared=None):
         shared = ev.load_backbone(staged_weights(first["backbone"]), device="cuda:0", dtype="bfloat16")
         ev.inject_lora(shared[1], r=8, alpha=16., dropout=0.)
     model = shared[1]
-    for folder, train, args in jobs:
-        identity = {k: train[k] for k in ("backbone", "dataset", "method", "seed")}
-        boundary()
-        progress(output=str(folder))
-        print(f"[V4 generate] {folder}", flush=True)
-        if ev.is_parametric_method(train["method"]):
-            try:
-                ev._generate_and_save(args, folder, train, shared_model=shared, shared_items=items, **identity)
-            finally:
-                unmerge_lora(model)
-        else:
-            with disable_lora(model):
-                ev._generate_and_save(args, folder, train, shared_model=shared, shared_items=items, **identity)
+    lora_modules = list(iter_lora_modules(model))
+    digest = cached_source_digest if cached_source_digest is not None else source_digest()
+    use_cache = gpu_base_cache is not None and bool(lora_modules)
+    ckpt_paths = [
+        (getattr(args, "ckpt", None) or train.get("checkpoint_path")) if ev.is_parametric_method(train["method"]) else None
+        for _, train, args in jobs
+    ]
+    def _enqueue_ckpt(idx):
+        cp = ckpt_paths[idx]
+        return prefetch.submit(_load_ckpt_with_sha, cp) if cp and Path(cp).is_file() else None
+
+    with ThreadPoolExecutor(max_workers=2) as prefetch:
+        inflight = {}
+        for i in range(min(2, len(jobs))):
+            inflight[i] = _enqueue_ckpt(i)
+        for i, (folder, train, args) in enumerate(jobs):
+            fut = inflight.pop(i, None)
+            if i + 2 < len(jobs):
+                inflight[i + 2] = _enqueue_ckpt(i + 2)
+            identity = {k: train[k] for k in ("backbone", "dataset", "method", "seed")}
+            boundary()
+            progress(output=str(folder))
+            print(f"[V4 generate] {folder}", flush=True)
+            if ev.is_parametric_method(train["method"]):
+                if use_cache and fut is not None:
+                    state, c_sha = fut.result()
+                    load_lora_state_dict(model, state)
+                    with torch.no_grad():
+                        for name, mod in lora_modules:
+                            orig = gpu_base_cache[name]
+                            delta = (mod.lora_B.detach().float() @ mod.lora_A.detach().float()) * mod.scaling
+                            merged_fp32 = orig.float() + delta.to(device=orig.device, dtype=torch.float32)
+                            mod.base_layer.weight.data.copy_(merged_fp32.to(dtype=orig.dtype))
+                            mod.merged = True
+                    try:
+                        ev._generate_and_save(
+                            args, folder, train, shared_model=shared, shared_items=items,
+                            premerged=True, cached_source_digest=digest, ckpt_sha=c_sha, **identity,
+                        )
+                    finally:
+                        with torch.no_grad():
+                            for name, mod in lora_modules:
+                                mod.base_layer.weight.data.copy_(gpu_base_cache[name])
+                                mod.merged = False
+                else:
+                    try:
+                        ev._generate_and_save(
+                            args, folder, train, shared_model=shared, shared_items=items,
+                            cached_source_digest=digest, **identity,
+                        )
+                    finally:
+                        unmerge_lora(model)
+            else:
+                with disable_lora(model):
+                    ev._generate_and_save(
+                        args, folder, train, shared_model=shared, shared_items=items,
+                        cached_source_digest=digest, **identity,
+                    )
 
 
 def score_jobs(jobs, *, judge=None):
@@ -90,7 +148,7 @@ def _prepare_stream_jobs(folders, ds, seed, official=False):
                 raise ValueError(f"Inconsistent completed evaluation {folder}")
             continue
         args = ev.parse_args(["--run_dir", str(folder), "--max_eval_samples", str(limit),
-                              "--max_new_tokens", "256", "--eval_batch_size", "64"] +
+                              "--max_new_tokens", "256", "--eval_batch_size", "200"] +
                              ([] if official else ["--dev_manifest", str(MANIFEST)]))
         job = (folder, train, args)
         pending.append(job)
@@ -116,11 +174,23 @@ def evaluate_streams(stream_tasks, official=False):
     require_gpu_guard("cuda:0", backbone="qwen2_7b", dataset=first_ds)
     with GpuSlot("cuda:0"):
         shared = None
+        gpu_base_cache = None
+        digest = source_digest()
         if all_generate:
             first_gen = all_generate[0][1]
             require_gpu_guard("cuda:0", locked=True, backbone=first_gen["backbone"], dataset=first_gen["dataset"])
             shared = ev.load_backbone(staged_weights(first_gen["backbone"]), device="cuda:0", dtype="bfloat16")
             ev.inject_lora(shared[1], r=8, alpha=16., dropout=0.)
+            gpu_base_cache = {
+                name: mod.base_layer.weight.data.detach().clone()
+                for name, mod in iter_lora_modules(shared[1])
+            }
+            for ds, items, pending, generate in prepared:
+                if generate:
+                    generate_jobs(
+                        generate, items, shared=shared,
+                        gpu_base_cache=gpu_base_cache, cached_source_digest=digest,
+                    )
         _, first_train, first_args = all_pending[0]
         require_gpu_guard(first_args.device, locked=True, backbone=first_train["backbone"], dataset=first_train["dataset"])
         judge = ev.PersonalizationRMEvaluator(
@@ -129,9 +199,8 @@ def evaluate_streams(stream_tasks, official=False):
             rm_batch_size=first_args.rm_batch_size,
             model_path=staged_weights(first_args.armorm_path),
         )
-        for ds, items, pending, generate in prepared:
-            if generate:
-                generate_jobs(generate, items, shared=shared)
+        # Release base weight backup after ArmoRM is resident so VRAM never dips below guard floor.
+        gpu_base_cache = None
         for ds, items, pending, generate in prepared:
             judge.attribute = ds[4:]
             score_jobs(pending, judge=judge)

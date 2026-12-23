@@ -1,0 +1,34 @@
+# M1c-Decomp 实验日志
+
+- **2026-12-22 23:10 CST** 完成 `01_instruction.md` 锁定与磁盘配额核查（`/data` 48G/300G、可用 453G；`/data2` 605G/3TB、可用 70T）。
+- **2026-12-22 23:12 CST** 完成 Layer 1 零 API、纯 CPU 长度与 EOS 截断控制分析（`python -B -m pref_sdpo.decomp_eval length-audit`，覆盖 M1b 全部 48 个 R50 单元 / 9,600 题，100% 匹配 `.score/` 逐题 ArmoRM 缓存）。产物：`outputs/pref_sdpo_main/_m1c_decomp_eval/length_truncation_report.json`。
+  - **关键发现 1（排除 Creative 截断/长度伪影）**：`Mixed50−Teacher` 在 `hs2_creative` 上原始差 `+4.16±1.42`；在纯 EOS 完成子集（未截断）为 **`+3.98`**，在截断子集为 **`+4.38`**，控制 `char_len` 与 `is_trunc` 后的 OLS 处理效应为 **`+4.16±1.20`**（完全保留，零衰减）。`Mixed50−SFT` 在 EOS 完成子集达 **`+8.41`**，OLS 控制后 **`+3.35±0.70`**。
+  - **关键发现 2（定位复合流偏低的直接机制）**：在两条 2D 复合流上，`Mixed50−Teacher` 在 **EOS 完成子集（`EOS_only`）已分别达到 `+1.72`（`creative_concise`）和 `+1.60`（`formal_concise`）**，但在 **256-token 截断子集（`Trunc_only`）几乎为零（`+0.07` 与 `+0.15`）**；而两条复合流仍有 **55.8%**（`creative_concise`）与 **36.0%**（`formal_concise`）被截断，拉低了整体 2D 均值（`+0.96`）。
+- **待执行**：提交 Layer 1 单维 ArmoRM GPU 评分（`decomp_eval submit-score-dims`，预计 ~5 分钟）以验证 2D 复合流内部两维（风格 vs 简洁）的权衡。
+- **2026-12-22 23:46 CST** 已提交 Layer 1 单维 ArmoRM GPU 评分作业 `122513`（`m1c_decomp_dims`，时限 `00:30:00`，Slurm 预计启动 `2026-12-23T00:12:34`）。
+- **2026-12-22 23:54 CST** 作业 `122513` 提前启动后 11 秒退出（`FAILED 1:0`）：`gpu_guard.py:553` 校验非豁免 profile 名需以基座前缀 `qwen2_` 开头，导致 `m1c_decomp_dims` 抛出 `RuntimeError: Unqualified backbone`。已将 `decomp_eval.py` profile 规范修正为 `qwen2_hs2_m1c_decomp` 并准备重提。
+- **2026-12-23 00:23 CST** 通过 `gpu_compliance` 与 `test_decomp_eval.py`/`test_m1c.py`（`8 passed`），重新提交单维 ArmoRM GPU 评分作业 `122545`（`qwen2_hs2_m1c_decomp`，时限 `00:30:00`）。
+- **2026-12-23 00:59 CST** 作业 `122545` 在 `gpu04` 跑完首个单元评分后因 `decomp_eval.py` 读取 `r["score"]` 而非 `rm_eval.SCORE_FIELD`（`"armorm_instruction_following"`）触发 `KeyError` 退出（`FAILED 1:0`，耗时 `04:21`）。已修复为直接引用 `SCORE_FIELD`、将同流 12 单元合批传给 `score_groups(*groups)` 并提高 `rm_batch_size=128` 减少小尾批与缩短卡时，同时补充单测校验后准备重提。
+- **2026-12-23 01:09 CST** 通过 `gpu_compliance` 与 `test_decomp_eval.py`（`4 passed`），重新提交单维 ArmoRM 评分作业 `122564`（`qwen2_hs2_m1c_decomp`，时限 `00:30:00`）。
+- **2026-12-23 01:18 CST** 作业 `122564` 成功完成（`COMPLETED 0:0`，耗时 `06:50`，均值 GPU 利用率 `68.83%`，峰值显存 `31,149 MiB`，0 监管事件），全部 24 个 2D 单元 × 2 单维（9,600 次评分）落盘至 `outputs/pref_sdpo_main/_m1c_decomp_eval/armorm_dims/summary.json`。
+  - **`hs2_creative_concise`（3 种子均值±标准差）**：
+    - `SFT`: `creative=63.62±1.98`, `concise=68.76±2.02`, `JSR>=60=58.33%`, `JSR>=70=22.67%`
+    - `Teacher`: `creative=64.14±1.00`, `concise=70.20±0.93`, `JSR>=60=63.00%`, `JSR>=70=25.00%`
+    - `Mixed`: `creative=65.01±1.22`, `concise=70.18±1.04`, `JSR>=60=63.00%`, `JSR>=70=26.17%`
+    - `Mixed50`: `creative=65.28±0.87`, `concise=70.03±1.74`, `JSR>=60=65.83%`, `JSR>=70=26.17%`
+    - `Mixed50−Teacher`：`creative +1.15`, `concise -0.17`, `JSR>=60 +2.83 pp`, `JSR>=70 +1.17 pp`；`Mixed50−SFT`：`creative +1.66`, `concise +1.27`, `JSR>=60 +7.50 pp`。
+  - **`hs2_formal_concise`（3 种子均值±标准差）**：
+    - `SFT`: `formal=68.25±3.13`, `concise=72.45±1.46`, `JSR>=60=73.17%`, `JSR>=70=46.83%`
+    - `Teacher`: `formal=67.53±4.59`, `concise=72.09±1.39`, `JSR>=60=70.50%`, `JSR>=70=45.00%`
+    - `Mixed`: `formal=68.35±3.42`, `concise=72.74±0.95`, `JSR>=60=73.50%`, `JSR>=70=50.33%`
+    - `Mixed50`: `formal=69.00±2.66`, `concise=72.96±0.63`, `JSR>=60=76.33%`, `JSR>=70=50.67%`
+    - `Mixed50−Teacher`：`formal +1.46`, `concise +0.87`, `JSR>=60 +5.83 pp`, `JSR>=70 +5.67 pp`（且跨种子标准差显著收敛）。
+- **2026-12-23 10:48 CST** 扩展 `decomp_eval.py` 纳入 M1c 新增组 `C`/`E`、多阈值 `JSR_RM`（50/60/65/70/75）与逐题两维差值相关性（`delta-audit`），通过 `gpu_compliance` 与 `test_decomp_eval.py`（`6 passed`）。重跑 `length-audit`（覆盖 6 组 72 单元）与 `delta-audit`（落盘 `armorm_dims/delta_correlations.json`），并提交 `122878` 补跑 `C`/`E` 12 个 2D 单元的单维 ArmoRM 评分。
+  - `delta_correlations.json`：`Mixed50−Teacher` 在 `creative_concise`（两维差值 Pearson `r=+0.6086`，3/3 种子正相关 `+0.56/+0.76/+0.51`）与 `formal_concise`（`r=+0.7433`，`+0.75/+0.89/+0.59`）上两维增益呈一致正相关，排除“内部拉扯”；`E−Teacher` 在 `hs2_creative` EOS 完成子集达 `75.61` vs `69.33`（`+6.28`，OLS 控制长度+截断后 `+4.55±2.02`）。
+- **2026-12-23 10:50 CST** 完成 Layer 2 50 题小样本裁判稳定性校准（`calibrate_judge`，`deepseek/deepseek-v4.1-flash-1017`，`calibration_report.json`）：
+  - **Pointwise 1–5 分制重测一致性**（0% 顺序偏置）：`quality=0.9562`, `style=0.9683`, `brevity=0.9752`, `overall=0.9588` → 均值 $\kappa = 0.9646 \ge 0.80$（**通过**）；
+  - **含平局双向 Pairwise 制**：完全反转率 **`8.0%`**（`< 10%` 门槛，**通过**），平局率 `52.0%`，非平首位选择率 `45.83%`。双协议均通过门禁，放行全量盲评。
+- **2026-12-23 11:03 CST** 完成 Layer 2 全量 3 种子 × 2 复合流 Pointwise 分解评测（`n_evals=3600`，覆盖 `Teacher`、`Mixed50`、`Mixed50JSD_TeacherKL` 组，落盘 `layer2_full/layer2_report.json`）：
+  - `hs2_creative_concise`：`Teacher`（`qual=3.132, style=2.332, brev=2.565, over=2.518, JSR≥4=3.00%`）、`Mixed50`（`+0.025 / +0.050 / -0.035 / +0.022`, `JSR≥4=3.33%`, `OLS_ctrl=+0.027`）、`E`（`+0.022 / +0.087 / -0.038 / +0.017`, `JSR≥4=3.50%`, `OLS_ctrl=+0.019`）。
+  - `hs2_formal_concise`：`Teacher`（`qual=3.480, style=3.785, brev=3.467, over=3.365, JSR≥4=35.50%`）、`Mixed50`（`+0.023 / +0.038 / -0.020 / +0.055`, `JSR≥4=35.83%`, `OLS_ctrl=+0.067`）、`E`（`+0.012 / +0.028 / -0.033 / +0.038`, `JSR≥4=35.83%`, `OLS_ctrl=+0.051`）。
+  - **独立裁判与 ArmoRM 高度收敛**：`Mixed50` 与 `E` 均确实提升了任务质量、风格表现（尤其 `creative_concise` 创造性 `+0.050 / +0.087`）和整体偏好满足度（控制长度后反升），但 `brevity` 均微降 `-0.020 ~ -0.038`，且 `creative_concise` 的 `JSR≥4` 仅 `3.0%–3.5%`（`style` 与 `brevity` 绝对均分仅 `~2.3–2.6`），构成下一轮 M1d/M1e 主攻靶点。

@@ -271,6 +271,7 @@ _EXEMPT_PROFILES = (
     "m0fb",
     "m0fc",
     "m0g_hs2_pilot",
+    "m1b_fixed_qual",
     "m0g_prelude_pilot",
 )
 
@@ -297,6 +298,8 @@ def qualification_status(cfg):
         return {"status": "exempt", "profile": profile}
     proof_path = ROOT / "qualified" / (profile + ".json")
     try:
+        if not proof_path.exists():
+            raise FileNotFoundError(proof_path)
         proof = read(proof_path)
     except FileNotFoundError:
         return {
@@ -334,6 +337,7 @@ def qualification_status(cfg):
     allowed_pilot_cfgs = (
         dict(cfg, profile="pilot"),
         dict(cfg, profile="m0g_hs2_pilot"),
+        dict(cfg, profile="m1b_fixed_qual"),
         dict(cfg, profile="m0g_prelude_pilot"),
     )
     identity_ok = (
@@ -409,6 +413,8 @@ def validate_launch(profile, command):
     """No arbitrary command may borrow the offline qualification exceptions."""
     command = list(command)
     restricted = {
+        "m1b_fixed_qual": ["pref_sdpo.m1b", "qualify"],
+        "qwen2_hs2_fixed": ["pref_sdpo.m1b", "execute"],
         "pilot": ["pref_sdpo.guard_pilot", "execute"],
         "m0fb": ["pref_sdpo.m0f", "execute", "B"],
         "m0fc": ["pref_sdpo.m0f", "execute", "C"],
@@ -519,7 +525,10 @@ def require_gpu_guard(device, *, locked=False, backbone=None, dataset=None):
         if config(profile) != info["config"]:
             raise RuntimeError("Guard configuration mismatch")
         validate_launch(profile, info["argv"])
-        preflight(info["config"])
+        # Optional fixed-run advisory was checked at submission and launch.
+        # UUID, bound source, live supervisor, device lock and boundary still apply.
+        if profile != "qwen2_hs2_fixed" or os.getenv("PREF_GUARD_STRICT_QUAL") == "1":
+            preflight(info["config"])
         if profile in (
             "smoke",
             "pilot",
@@ -528,6 +537,7 @@ def require_gpu_guard(device, *, locked=False, backbone=None, dataset=None):
             "m0fb",
             "m0fc",
             "m0g_hs2_pilot",
+            "m1b_fixed_qual",
             "m0g_prelude_pilot",
         ):
             expected_prefix = "prelude_" if profile == "m0g_prelude_pilot" else "hs2_"
@@ -607,6 +617,7 @@ def supervise(cfg, cmd):
     qual_for = {
         "pilot": "qwen2_hs2",
         "m0g_hs2_pilot": "qwen2_hs2",
+        "m1b_fixed_qual": "qwen2_hs2_fixed",
         "m0g_prelude_pilot": "qwen2_prelude",
     }.get(cfg["profile"])
     manifest = dict(
@@ -678,7 +689,7 @@ def supervise(cfg, cmd):
                         flush=True,
                     )
                 if (
-                    cfg["profile"] in ("pilot", "m0g_hs2_pilot", "m0g_prelude_pilot")
+                    cfg["profile"] in ("pilot", "m0g_hs2_pilot", "m0g_prelude_pilot", "m1b_fixed_qual")
                     and time.time() - policy.start >= 2940
                 ):
                     (folder / "end_observation").touch()

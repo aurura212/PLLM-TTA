@@ -58,6 +58,7 @@ def submit_job(
         "m0fb",
         "m0fc",
         "m0g_hs2_pilot",
+        "m1b_fixed_qual",
         "m0g_prelude_pilot",
     ) and (
         api

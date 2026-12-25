@@ -103,8 +103,13 @@ def load_prelude_split(
     *,
     user_id: str | None = None,
     data_root: str | Path = "data/prelude",
+    fixed_test_seed: int | None = 0,
 ) -> dict[str, Any]:
-    """Load strictly disjoint per-user train/test splits for PRELUDE Summarization or Email Writing."""
+    """Load strictly disjoint per-user train/test splits for PRELUDE Summarization or Email Writing.
+
+    When fixed_test_seed is not None (default 0), every user's held-out test set is fixed across
+    all training seeds, and only the online training subset and interaction order vary with `seed`.
+    """
     root = Path(data_root)
     if dataset_name == "prelude_summ":
         pool_path = root / "summarization_pool.jsonl"
@@ -145,8 +150,6 @@ def load_prelude_split(
                 items.append(raw)
         if len(items) < n_train + n_test:
             raise ValueError(f"User {u!r} has only {len(items)} items, need {n_train + n_test}")
-        rng = random.Random(f"{int(seed)}:{u}")
-        rng.shuffle(items)
 
         def _fmt(raw: dict[str, Any], idx: int) -> dict[str, Any]:
             return {
@@ -159,8 +162,24 @@ def load_prelude_split(
                 "order_idx": idx,
             }
 
-        train_u = [_fmt(r, i) for i, r in enumerate(items[:n_train])]
-        test_u = [_fmt(r, i) for i, r in enumerate(items[n_train : n_train + n_test])]
+        if fixed_test_seed is not None:
+            test_rng = random.Random(f"test:{int(fixed_test_seed)}:{u}")
+            pool = list(items)
+            test_rng.shuffle(pool)
+            test_raw = pool[:n_test]
+            train_pool = pool[n_test:]
+            train_rng = random.Random(f"train:{int(seed)}:{u}")
+            train_rng.shuffle(train_pool)
+            train_raw = train_pool[:n_train]
+        else:
+            rng = random.Random(f"{int(seed)}:{u}")
+            pool = list(items)
+            rng.shuffle(pool)
+            train_raw = pool[:n_train]
+            test_raw = pool[n_train : n_train + n_test]
+
+        train_u = [_fmt(r, i) for i, r in enumerate(train_raw)]
+        test_u = [_fmt(r, i) for i, r in enumerate(test_raw)]
         _assert_zero_overlap(train_u, test_u, id_key="id", text_key="article", context=f"{dataset_name}:{u}")
         users_payload[u] = {
             "user_id": u,

@@ -337,7 +337,7 @@ def _build_slot_spec(
             "tea_als": [],
         }
 
-    if not has_g:
+    if not has_g and method != "mirror":
         return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
 
     stu_rollouts = [t for t in (b_item.get("student_rollouts") or []) if t and t.strip()]

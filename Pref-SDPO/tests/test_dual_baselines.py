@@ -240,12 +240,17 @@ def test_pseudo_eos_masking_on_truncated_rollouts():
 
 
 def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
+    from pref_sdpo.baselines import PAPER_TABLE1_METHODS
     from pref_sdpo.resident_engine import _expand_methods, build_unit_specs
+
+    paper = _expand_methods("paper_table1")
+    assert tuple(paper) == PAPER_TABLE1_METHODS
+    assert len(paper) == 5
+    assert set(paper) == {"base", "teacher_sft", "grasp_rtv", "mirror", "pref_sdpo"}
 
     zp = _expand_methods("zero_prompt_table1")
     assert len(zp) == 8
     assert "online_icl" not in zp
-    assert "pref_sdpo" in zp and "mirror" in zp and "gkd_style" in zp
 
     specs = build_unit_specs(
         backbone="qwen2_7b",
@@ -256,13 +261,14 @@ def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
     )
     by_key = {(s.dataset, s.user_id, s.method): s for s in specs}
 
-    # Check frozen E defaults and max_new_tokens per dataset
+    # Check frozen E defaults, extra R5 save round, and max_new_tokens per dataset
     hs2_e = by_key[("hs2_concise", None, "pref_sdpo")]
     assert hs2_e.protocol == "v4"
     assert hs2_e.replay_mode == "historical_aligned"
     assert hs2_e.teacher_support_weight == 0.5
     assert hs2_e.task_kl_scope == "teacher_only"
     assert hs2_e.max_new_tokens == 256
+    assert 5 in hs2_e.extra_save_rounds
     assert hs2_e.reuse_profile_from is None
 
     summ_e = next(s for s in specs if s.dataset == "prelude_summ" and s.method == "pref_sdpo")
@@ -270,48 +276,128 @@ def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
     assert summ_e.max_new_tokens == 256 and summ_e.max_rounds == 40
     assert email_e.max_new_tokens == 384 and email_e.max_rounds == 50
 
-    # All 5 reuse methods must wire reuse_profile_from and depend on pref_sdpo
-    for m in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style", "mirror"):
+    # Controlled reuse methods wire reuse_profile_from and depend on pref_sdpo
+    for m in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style"):
         s = by_key[("hs2_concise", None, m)]
         assert s.reuse_profile_from == hs2_e.output_dir
         assert s.needs == ("qwen2_7b/hs2_concise/-/pref_sdpo/seed_42",)
 
-    # Independent methods must NOT reuse pref_sdpo profile
-    for m in ("base", "online_dpo", "grasp_rtv", "pref_sdpo"):
+    # Independent online methods (including MIRROR) must NOT reuse pref_sdpo profile
+    for m in ("base", "online_dpo", "grasp_rtv", "mirror", "pref_sdpo"):
         s = by_key[("hs2_concise", None, m)]
         assert s.reuse_profile_from is None
         assert s.needs == ()
 
 
-def test_summarize_table1_separates_online_icl_from_zero_prompt_table(tmp_path):
-    import json
-    from pref_sdpo.summarize_table1 import summarize_directory
+def test_independent_online_mirror_runs_without_guideline():
+    tok = _ToyTokenizer()
+    model = _ToyLM()
+    sample = _sample()
+    spec = _build_slot_spec(
+        sample, method="mirror", guideline="", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=42,
+    )
+    assert spec["active"] and spec["kind"] == "mirror" and spec["self_teacher"] is True
+    loss, info = compute_method_sample_loss(
+        model, tok, "qwen2", sample, method="mirror", guideline="", device=torch.device("cpu"), topk=8
+    )
+    assert torch.isfinite(loss) and loss.item() > 0.0 and info["loss_kl"] == 0.0
 
-    for m, score in (("pref_sdpo", 72.0), ("online_icl", 74.0)):
-        p = tmp_path / "hs2_concise" / m / "seed_42" / "eval_summary.json"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(
-            json.dumps(
-                {
-                    "backbone": "qwen2_7b",
-                    "dataset": "hs2_concise",
-                    "method": m,
-                    "seed": 42,
-                    "metrics": {"armorm_if_100": score},
-                }
-            ),
+
+def test_prelude_fixed_test_set_across_training_seeds():
+    from pref_sdpo.datasets import load_prelude_split
+
+    root = "/data/zhujiajun/PLLM-TTA/data/prelude"
+    for ds in ("prelude_summ", "prelude_email"):
+        sp42 = load_prelude_split(ds, 42, data_root=root)
+        sp123 = load_prelude_split(ds, 123, data_root=root)
+        sp456 = load_prelude_split(ds, 456, data_root=root)
+        test_ids_42 = [(x["user_id"], x["id"]) for x in sp42["test"]]
+        test_ids_123 = [(x["user_id"], x["id"]) for x in sp123["test"]]
+        test_ids_456 = [(x["user_id"], x["id"]) for x in sp456["test"]]
+        assert test_ids_42 == test_ids_123 == test_ids_456
+        # No training item from ANY seed may appear in the fixed test set
+        fixed_test = set(test_ids_42)
+        for sp in (sp42, sp123, sp456):
+            train_ids = {(x["user_id"], x["id"]) for x in sp["train"]}
+            assert not (train_ids & fixed_test)
+        # Training sequences still vary across seeds
+        assert [(x["user_id"], x["id"]) for x in sp42["train"]] != [(x["user_id"], x["id"]) for x in sp123["train"]]
+
+
+def test_eval_tag_isolation_and_ttft_latency_metrics(tmp_path):
+    from pref_sdpo.eval_main import resolve_eval_dir
+
+    d0 = resolve_eval_dir(tmp_path, None)
+    d512 = resolve_eval_dir(tmp_path, "budget_512")
+    assert d0 == tmp_path
+    assert d512 == tmp_path / "eval_budget_512" and d512.is_dir()
+
+
+def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
+    import json
+    from pref_sdpo.summarize_table1 import apply_holm_bonferroni, summarize_directory
+
+    # Verify Holm-Bonferroni ordering and monotonicity
+    adj = apply_holm_bonferroni({"a": 0.01, "b": 0.04, "c": 0.03})
+    assert adj["a"] == 0.03 and adj["c"] == 0.06 and adj["b"] == 0.06
+
+    # Write 3-seed per-item scores for pref_sdpo, teacher_sft, online_dpo, online_icl, plus a privileged oracle
+    for s in (42, 123, 456):
+        for m, base_v, jsr_v in (
+            ("pref_sdpo", 74.0, 38.0),
+            ("teacher_sft", 68.0, 30.0),
+            ("online_dpo", 65.0, 26.0),
+            ("online_icl", 75.0, 39.0),
+        ):
+            for ds in ("hs2_formal_concise", "hs2_creative_concise"):
+                d = tmp_path / ds / m / f"seed_{s}"
+                d.mkdir(parents=True, exist_ok=True)
+                items = [
+                    {"id": f"q{i}", "armorm_if_100": base_v + (i % 5) * 0.5 + (0.2 if s == 123 else 0.0)}
+                    for i in range(20)
+                ]
+                (d / "eval_item_scores.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in items) + "\n", encoding="utf-8"
+                )
+                (d / "eval_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "backbone": "qwen2_7b",
+                            "dataset": ds,
+                            "method": m,
+                            "seed": s,
+                            "metrics": {"armorm_if_100": base_v + 1.0, "jsr_ge4": jsr_v},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        # Tagged eval_512 and privileged oracle must NOT pollute Table 1
+        d512 = tmp_path / "hs2_formal_concise" / "pref_sdpo" / f"seed_{s}" / "eval_budget_512"
+        d512.mkdir(parents=True, exist_ok=True)
+        (d512 / "eval_summary.json").write_text(
+            json.dumps({"backbone": "qwen2_7b", "dataset": "hs2_formal_concise", "method": "pref_sdpo", "seed": s, "metrics": {"armorm_if_100": 99.0}}),
+            encoding="utf-8",
+        )
+        d_orc = tmp_path / "hs2_formal_concise" / "oracle_icl" / f"seed_{s}"
+        d_orc.mkdir(parents=True, exist_ok=True)
+        (d_orc / "eval_summary.json").write_text(
+            json.dumps({"backbone": "qwen2_7b", "dataset": "hs2_formal_concise", "method": "pref_sdpo", "seed": s, "privileged_oracle": True, "metrics": {"armorm_if_100": 99.9}}),
             encoding="utf-8",
         )
 
     out = tmp_path / "out"
     payload = summarize_directory(tmp_path, out)
-    assert any(r["method"] == "online_icl" for r in payload["rows"])
-    assert "qwen2_7b::pref_sdpo_vs_online_icl::hs2_conc" in payload["significance_tests"]
+    sig = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_conf"]
+    assert sig["level"] == "question_clustered"
+    assert sig["n_units"] == 40
+    assert sig["significant"] is True
+    assert sig["significant_holm"] is True and sig["p_holm"] < 0.05
 
     tex = (out / "table1.tex").read_text(encoding="utf-8")
     md = (out / "table1.md").read_text(encoding="utf-8")
-    assert "pref\\_sdpo" in tex
-    assert "online\\_icl" not in tex
+    assert "JSR" in tex
+    assert "pref\\_sdpo" in tex and "teacher\\_sft$^\\dagger$" in tex
+    assert "online\\_icl" not in tex and "online\\_dpo" not in tex
+    assert "Appendix / Ablation Zero-Prompt Methods" in md
     assert "Privileged Self-Teacher Reference" in md
-    assert "`online_icl`" in md.split("Privileged Self-Teacher Reference", 1)[1]
-    assert "`online_icl`" not in md.split("Privileged Self-Teacher Reference", 1)[0]

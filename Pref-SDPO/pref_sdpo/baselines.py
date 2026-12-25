@@ -34,8 +34,18 @@ ALL_METHODS = (
     "pref_sdpo",
 )
 
-# Paper Table 1 excludes hyp_reflect (no official open-source code available).
-# MIRROR (https://github.com/rabbitrose/MIRROR.git) is included in Table 1.
+# Paper Table 1 (5 strictly zero-prompt methods x 3 backbones = 15 rows):
+# Base, Teacher-SFT (controlled teacher imitation), GRASP-RTV, MIRROR, Pref-SDPO.
+PAPER_TABLE1_METHODS = (
+    "base",
+    "teacher_sft",
+    "grasp_rtv",
+    "mirror",
+    "pref_sdpo",
+)
+
+# Full evaluation registry (includes Online-ICL for Table 3, Teacher-Only JSD for Table 2a,
+# Online-DPO for Qwen2 Appendix / Shift, and legacy GKD-style).
 TABLE1_METHODS = (
     "base",
     "online_icl",
@@ -318,7 +328,7 @@ def compute_method_sample_loss(
         total = l_sft + beta_kl * l_kl
         return total, {"loss_sft": float(l_sft.item()), "loss_kl": float(l_kl.item())}
 
-    if not has_g:
+    if not has_g and method != "mirror":
         return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
 
     stu_rollouts = [t for t in (sample.get("student_rollouts") or []) if t and t.strip()]

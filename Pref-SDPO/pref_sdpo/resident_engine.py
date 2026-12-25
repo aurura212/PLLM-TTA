@@ -23,6 +23,7 @@ from pref_sdpo import guard_checkpoint as checkpoint
 from pref_sdpo import repro, semantics
 from pref_sdpo.baselines import (
     ALL_METHODS,
+    PAPER_TABLE1_METHODS,
     TABLE1_METHODS,
     grasp_rtv_filter,
     is_parametric_method,
@@ -31,7 +32,7 @@ from pref_sdpo.baselines import (
     uses_memory_prompt,
 )
 from pref_sdpo.batched_ops import AnchorResponseCache, execute_batched_optimizer_step
-from pref_sdpo.compiler import DistillabilityCompiler
+from pref_sdpo.compiler import DistillabilityCompiler, REVISION_SYSTEM_PROMPT, REVISION_USER_TEMPLATE
 from pref_sdpo.datasets import (
     HELPSTEER2_DATASETS,
     PRELUDE_DATASETS,
@@ -123,6 +124,7 @@ class UnitSpec:
     max_rounds: int = 50
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
     save_every: int = 10
+    extra_save_rounds: tuple[int, ...] = (5,)
     memory_backend: str = DEFAULT_MEMORY_BACKEND
     offline_mock_sim: bool = False
     sim_model: str = "offline_mock"
@@ -1180,6 +1182,8 @@ def _apply_api_result(ctx: _SlotContext, res: dict[str, Any]) -> None:
             ctx.round_edit_cost = normalized_edit_cost(ctx.round_primary_resp, ed["edited"])
             ctx.round_pos_text = ed["edited"]
             ctx.round_neg_text = ctx.round_primary_resp
+        elif ctx.spec.method == "mirror":
+            ctx.round_pos_text = ctx.round_primary_resp
         ctx.round_feedback = (
             f"User revised the draft to match preferred style: {ed['edited'][:240]}"
             if not ed["accepted"]
@@ -1188,7 +1192,12 @@ def _apply_api_result(ctx: _SlotContext, res: dict[str, Any]) -> None:
     else:
         ctx.round_feedback = str(res["critique"])
 
-    if ctx.spec.method in (
+    if ctx.spec.method == "mirror" and ctx.reused_dir is None:
+        # Independent online MIRROR has no preference memory:
+        # - PRELUDE uses the simulated user's edit directly as reference solution (pos_text).
+        # - HelpSteer2 uses the local frozen base model to produce a critique-revised reference solution.
+        ctx.phase = "need_update" if ctx.is_prelude else "need_teacher"
+    elif ctx.spec.method in (
         "pref_sdpo",
         "online_icl",
         "teacher_sft",
@@ -1781,17 +1790,30 @@ def run_resident_queue(
                 # 4) Batched frozen teacher rollout generation + batched GRASP-RTV filter
                 tea_slots = [c for c in active_slots if c.phase == "need_teacher"]
                 if tea_slots:
-                    t_prompts = [
-                        _build_chat_prompt(
-                            tokenizer,
-                            c.model_family,
-                            DEFAULT_SYSTEM_PROMPT,
-                            teacher_user(c.round_query, guideline=c.current_rubric)
-                            if c.current_rubric.strip()
-                            else c.round_query,
-                        )
-                        for c in tea_slots
-                    ]
+                    t_prompts: list[str] = []
+                    for c in tea_slots:
+                        if c.spec.method == "mirror" and c.reused_dir is None:
+                            rev_user = REVISION_USER_TEMPLATE.format(
+                                query=c.round_query[:400],
+                                response=c.round_primary_resp[:800],
+                                feedback=c.round_feedback[:300],
+                            )
+                            t_prompts.append(
+                                _build_chat_prompt(
+                                    tokenizer, c.model_family, REVISION_SYSTEM_PROMPT, rev_user
+                                )
+                            )
+                        else:
+                            t_prompts.append(
+                                _build_chat_prompt(
+                                    tokenizer,
+                                    c.model_family,
+                                    DEFAULT_SYSTEM_PROMPT,
+                                    teacher_user(c.round_query, guideline=c.current_rubric)
+                                    if c.current_rubric.strip()
+                                    else c.round_query,
+                                )
+                            )
                     max_tok = max(c.spec.max_new_tokens for c in tea_slots)
                     with disable_lora(model):
                         t_texts, t_leaks, t_metas = _batch_generate_prompts(
@@ -1804,6 +1826,8 @@ def run_resident_queue(
                         c.think_leaks += lk
                         c.round_teacher_rollouts = [txt]
                         c.round_teacher_eos_hits = [bool(t_mt["eos_hit"])]
+                        if c.spec.method == "mirror" and c.reused_dir is None:
+                            c.round_pos_text = txt
                         if c.spec.method == "teacher_sft" and c.reused_dir is not None and not txt.strip():
                             c.empty_count += 1
                         if c.spec.method == "grasp_rtv":
@@ -2341,7 +2365,15 @@ def run_resident_queue(
                         and home()
                     )
                     stop_prefix = lam is not None and 0 < cfg.stop_after_round <= c.round_idx
-                    saving = finish or pause or drill or stop_prefix or c.round_idx % c.spec.save_every == 0 or c.round_idx == len(c.train_items)
+                    saving = (
+                        finish
+                        or pause
+                        or drill
+                        or stop_prefix
+                        or c.round_idx % c.spec.save_every == 0
+                        or c.round_idx in c.spec.extra_save_rounds
+                        or c.round_idx == len(c.train_items)
+                    )
                     if saving:
                         _commit_slot_checkpoint(c, device)
                         if drill:
@@ -2509,7 +2541,7 @@ def build_unit_specs(
                     )
                     needs: tuple[str, ...] = ()
                     reuse_from: str | None = None
-                    if method in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style", "mirror"):
+                    if method in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style"):
                         reuse_from = str(pref_dir)
                         if "pref_sdpo" in methods:
                             needs = (pref_uid,)
@@ -2556,7 +2588,9 @@ def _expand_methods(raw: str) -> list[str]:
     tokens = [t.strip() for t in raw.split(",") if t.strip()]
     out: list[str] = []
     for t in tokens:
-        if t == "all_table1":
+        if t == "paper_table1":
+            out.extend(PAPER_TABLE1_METHODS)
+        elif t == "all_table1":
             out.extend(TABLE1_METHODS)
         elif t == "zero_prompt_table1":
             out.extend(m for m in TABLE1_METHODS if not uses_memory_prompt(m))

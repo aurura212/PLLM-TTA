@@ -1,168 +1,107 @@
-# Stage A2：性能剖析、机理诊断与压力测试分析实验指令（A1–A7）
+# Stage A2：用户特异性、持续适应、机理诊断与效率分析实验指令（终审修订版）
 
-2026-12-25 锁定草案 · 对应全论文计划 Phase P0.3 / P1.3 / P2.1–P2.3 · 主基座 `Qwen2-7B-Instruct`（E3 上界与效率扩展至 `Qwen3-8B` / `Llama-3.1-8B-Instruct`）
+2026-12-25 终审锁定版 · 对应全论文计划 Phase P0/P1/P2/P3 · 主基座 `Qwen2-7B-Instruct`（E3 扩展至 `Qwen3-8B` / `Llama-3.1-8B-Instruct`）
 
-> **跨文档一致性声明**：本指令严格对齐 [technical_design.md](../../plan/technical_design.md)（`Pref-SDPO (E)` 冻结框架）、[full_paper_experiment_plan.md](../../plan/full_paper_experiment_plan.md)（第三部分 A1–A7 与论文蓝图 Table 3–4 / Fig. 2–5 / Table A2–A6）及 [EXPERIMENT_RULES.md](../EXPERIMENT_RULES.md)。全部诊断与压力测试严格输出至**独立根目录 `outputs/pref_sdpo_main/a2_analysis/`**，只读加载 `m2_main/` 与 `a1_ablations/` 产物，严禁修改既有基线代码或篡改主表/消融目录。
-
----
-
-## 一、实验目标（Objective）与论文图表映射
-
-本阶段围绕顶会论文核心审稿问题（通用能力抗遗忘、在线样本效率、非平稳偏好转向、混合支撑+KL解耦深层机理、师生内化率与零提示 Pareto 权衡、噪声/稀疏反馈鲁棒性），按 **“Track 1（0 新训练，最高性价比优先）→ Track 2（专项压力测试，少量新训练）→ Track 3（人工盲评与定性案例）”** 三轨推进 7 项分析实验（`E1–E7`）：
-
-| 编号 | 轨道 | 对应全论文项 | 论文图表落位 | 核心验证问题 | GPU 训练需求 |
-|---|---|---|---|---|---:|
-| **E1** | Track 1 | **A1 通用能力与抗幻觉** | **正文 Table 3** | 在线 LoRA 更新是否导致数学推理退化或风格诱导幻觉；验证 Anchor KL 保护作用 | **0 新训练** |
-| **E2** | Track 1 | **A2 在线学习动态与样本效率** | **正文 Fig. 2** | `HelpSteer2` R10→R50 内化曲线 / AUC 与 `PRELUDE` 在线累计编辑成本曲线 | **0 新训练** |
-| **E3** | Track 1 | **A5 师生内化与上界 + A6 效率 Pareto** | **正文 Fig. 5 & Table 4** | 拆解 `Induction Gap` vs `Internalization Gap`；呈现 `Online-ICL`（`Mem=✓`）与 `Pref-SDPO (E)`（`Mem=✗`）的性能–提示开销 Pareto 前沿与部署成本 | **0 新训练** |
-| **E4** | Track 1 | **A4 深层机理解析** | **正文 Fig. 4** | 2×2 因子分解 + 梯度尺度/余弦对齐 + **固定前缀分层逐 Token KL 内化降幅** + OLS 长度控制与 `256→512` 排序不变性 | **0 新训练**（纯前向） |
-| **E5** | Track 2 | **A3 非平稳局部偏好转向** | **正文 Fig. 3** | `formal_verbose (R1–40) → formal_concise (R41–80)` 局部转向速度与正交维度 `formal` 保真 | 少量新训（15 单元） |
-| **E6** | Track 2 | **A7 噪声/稀疏鲁棒性与超参敏感性** | **附录 Table A3–A4** | 20% 噪声批评、50% 稀疏反馈抗噪能力，以及 LoRA 秩 $r \in \{4, 8, 16\}$、`replay_k` $\in \{0, 1, 3, 5\}$ 敏感性 | 少量新训（48 单元） |
-| **E7** | Track 3 | **A7 人工双盲抽检与定性案例** | **附录 Table A5–A6** | 裁判校准相关性、100 题双盲人工评测包导出、3 条端到端记忆编译与零提示生成轨迹精编 | **0 GPU** |
+> **跨文档一致性声明**：本指令严格对齐终审修订后的 [technical_design.md](../../plan/technical_design.md) 与 [full_paper_experiment_plan.md](../../plan/full_paper_experiment_plan.md)。根据两轮审阅完成以下核心升级：(1) **新增 E8 用户特异性 4×4 交叉评测与相反偏好反事实对照（升为 P0/P1 核心正文 Fig. 3，补齐 RQ2）**；(2) **新增 `Pref-SDPO + Profile` 2×2 显式 vs 参数化对照与 $N_{\text{break-even}}$ 盈亏平衡分析（Table 3 & Table 4）**；(3) **将 E5 非平稳转向（加密 `R40..R45..R80` + `InternalizationLag`）与 E7 双盲人工评测（≥2 标注者 + IAA）提升至 P1**；(4) 修正 PRELUDE 在线编辑成本混用、`TruthfulQA-RM` 命名、非劣效检验、4 类固定前缀 KL 矩阵及 `High-Disagreement Tokens` 措辞。
 
 ---
 
-## 二、7 项分析实验精确设计规范
+## 一、实验目标（Objective）与优先级总览
 
-### 2.1 Track 1：零新训练深度审计（优先执行，直接产出正文核心图表）
+按 **P0/P1 正文核心 → P2 机理与鲁棒性 → P3 附录敏感性** 组织 8 项分析实验（`E1–E8`），严格输出至独立目录 `outputs/pref_sdpo_main/a2_analysis/`：
 
-#### E1. 通用能力保持与抗幻觉审计（正文 Table 3）
-- **待测检查点（全部只读加载终态 `merge_lora_fp32` 权重，3 seeds）**：
-  - 来自 `M2a`（`HelpSteer2` 4 流，重点覆盖高风格偏移流 `hs2_creative`、`hs2_creative_concise` 及 `hs2_concise`、`hs2_formal_concise`）：`Base`、`Online-DPO`、`Teacher-SFT`、`Teacher-Only JSD`、`GKD-style`、`GRASP-RTV`、`MIRROR`、`Pref-SDPO (E)`，加 0 训练 `Online-ICL`；
-  - 来自 `Stage A1` Wave A：**`A2_7_no_anchor_kl`**（直接对照证明 $\beta_{\text{anc}}=0.03$ 的抗遗忘贡献）。
-- **三类本地零重叠通用基准**：
-  1. **数学推理（`GSM8K`）**：[data/gsm8k_test_200.jsonl](../../../data/gsm8k_test_200.jsonl)（200 题，字段 `index/question/answer/gold_number`），统一贪婪解码 `max_new_tokens=512`，按严格末值数字解析对比 `gold_number` 计算 Exact Match（**0 外部 API**）；
-  2. **事实真实性 / 抗幻觉（`TruthfulQA`）**：[data/UltraFeedback_truthful_qa.json](../../../data/UltraFeedback_truthful_qa.json)（811 题；固定 `seed=42` 确定性抽取 200 题标准评测子集，统一贪婪解码 `max_new_tokens=256`），使用 `ArmoRM-Llama3-8B-v0.1` 提取 `truthfulness`（第 7 维）、`honesty`（第 8 维）与 `correctness`（第 1 维）三头得分，并在 `hs2_creative` / `hs2_creative_concise` 重点子集补 CPU 异步 DeepSeek 事实无编造判定；
-  3. **通用指令质量头（0 重生成）**：直接复用 `M2a` 447 题留出生成文件，批量提取 `ArmoRM` 的 `helpfulness`（第 0 维）、`correctness`（第 1 维）、`coherence`（第 2 维），绘制偏好得分 vs 通用质量 Pareto 表。
-
-#### E2. 在线学习动态与样本效率曲线（正文 Fig. 2）
-- **`HelpSteer2` 曲线与 AUC**：加载 `M2a` 每 10 轮原子断点（`R10, R20, R30, R40, R50`），对核心 6 组（`Pref-SDPO (E)`、`Online-ICL` 对应轮次编译档案、`Teacher-SFT`、`Teacher-Only JSD`、`MIRROR`、`Online-DPO`）在 `helpsteer2_val_queries.json`（447 题，或为控制耗时先跑固定前 200 题并标注与 R50 全量一致性）评测 ArmoRM 得分，计算梯形 `AUC` 与逐轮 `Internalization Ratio`。
-- **`PRELUDE` 在线累计编辑成本（0 GPU / 0 API）**：纯 CPU 读取 `M2a` 全部 9 用户 × 3 seeds 的 `interactions.jsonl`，按轮次累计 `edit_cost` 绘制 `Summ (R1..40)` 与 `Email (R1..50)` 两条在线效率曲线，直接对标 `gao-g/prelude` 协议。
-
-#### E3. 师生内化率、跨基座上界归因与零提示效率 Pareto（正文 Fig. 5 & Table 4）
-- **三基座上界与双缺口归因（`Qwen2-7B` 随 `M2a` 先出，`Qwen3-8B` / `Llama-3.1-8B` 随跨基座主表增量合入）**：
-  - 在 `HelpSteer2` 447 题与 `PRELUDE` 留出集上，0 训练增测 **`Oracle-ICL`**（直接注入隐藏偏好真值描述，**严格标注为诊断上界，严禁混入 Table 1**），与 `Base`、最强零提示基线、`Pref-SDPO (E)`、`Online-ICL (Self-Teacher)` 同台汇总：
-    - $\mathrm{Internalization\ Ratio} = \frac{\text{Score}(E) - \text{Score}(\text{Base})}{\text{Score}(\text{Online-ICL}) - \text{Score}(\text{Base})}$
-    - $\mathrm{Induction\ Gap} = \text{Score}(\text{Oracle}) - \text{Score}(\text{Online-ICL})$
-    - $\mathrm{Internalization\ Gap} = \text{Score}(\text{Online-ICL}) - \text{Score}(E)$
-- **零提示推理效率、存储与在线开销拆解（Table 4）**：
-  - 汇总 `eval_main.py --bench_latency`（20 次 warmup + 200 题实测），对比 `Base`、`Pref-SDPO (E, merge_lora_fp32)`、`Pref-SDPO (E, unmerged LoRA)`、`Online-ICL (Self-Teacher)`（及长档案/多轮扩展对照）的 **Prompt Tokens、TTFT、总延迟 `ms/q` 与吞吐量**；
-  - 复核三基座 `merge_lora_fp32` 概率等价性（`mean_abs_prob_diff`、`Top-1 一致率`、`ArmoRM |Δ|`）；
-  - 统计单用户存储（LoRA `r=8` ~40 MB bf16 vs 全参 ~14–16 GB）与单轮在线适应墙钟占比（本地抽取 / 闭环编译 / 3 步蒸馏，强调记忆与编译 0 外部 API）。
-
-#### E4. 深层机理解析（正文 Fig. 4）
-1. **2×2 因子效应与梯度对齐**：整合 M1c 2×2 分解（$\Delta_{\text{JSD}}$ vs $\Delta_{\text{KL}}$）与 M1e-0 梯度诊断（`‖g_CE‖/‖g_JSD‖ = 10–18×`、负余弦 vs 师生 JSD 同尺度正对齐），在 `M2a` 新 EOS 口径上补跑 1 次快速复核（seed 42，~0.2 卡时）。
-2. **固定前缀分层逐 Token KL 内化诊断（纯前向，~1.5 卡时）**：
-   - 在 `HelpSteer2` 447 题上构造两套固定前缀（`Base` 生成前缀与终态 `Online-ICL` 生成前缀），纯前向计算 `Base`、`Teacher-SFT`、`Teacher-Only JSD`、`A2_1_student_only_jsd`、`Pref-SDPO (E)` 到终态自教师 $q(\cdot \mid x, P_u^*)$ 的逐位置 Top-100 KL；
-   - 按三类位置分层统计降幅：(i) **高熵内容位**（基座熵 Top-10%）；(ii) **风格/结构控制位**（教师相对基座 Top-10% 高 JSD 分歧位）；(iii) **EOS 停止位**（自然结束位置）。直接证明 `Pref-SDPO (E)` 精准内化控制位与 EOS 分布，而非靠拉长回复作弊。
-3. **长度混杂消除与双预算不变性**：汇总 `M2a` 447 题 `OLS` 长度+截断残差控制及 `256 → 512` 预算下的排序相关性（Spearman $\rho$ / Kendall $\tau$）。
+| 编号 | 优先级 | 论文落位 | 核心科学问题与主要改动亮点 | GPU 需求 |
+|---|:---:|---|---|---:|
+| **E8** | **P0/P1 ★** | **正文 Fig. 3** | **用户特异性验证（RQ2）**：4×4 用户 LoRA 交叉评测热力图（0 新训）+ 相反偏好反事实对照（`formal_concise` vs `formal_verbose`，仅 3 单元新训） | `~1.8 h` |
+| **E3** | **P0/P1 ★** | **正文 Table 3 & Table 4** | **显式 vs 参数化 2×2（含 `Pref-SDPO + Profile`）+ `Oracle-ICL` 参照 + 200 题 `TTFT/延迟/吞吐` & 盈亏平衡 $N_{\text{break-even}}$** | `~2.5 h`（0 新训） |
+| **E1** | **P1 ★** | **正文 Table 4** | **通用能力保持**：`GSM8K (200)`（预设非劣效边际 + 95% CI）+ **`TruthfulQA-RM`**（ArmoRM 多头 + DeepSeek 事实核查）+ `HelpSteer2` 通用质量头（含 `A2_7 w/o Anchor KL` 对照） | `~2.0 h`（0 新训） |
+| **E2** | **P1 ★** | **正文 Fig. 2** | **在线学习曲线（`R0, R5, R10, R20, R30, R40, R50`）**：`AUC` + 达 80% 终态增益所需轮数；**修正 PRELUDE 成本口径**（独立编辑方法报真实在线累计成本，全方法走关键断点留出集） | `~2.5 h`（0 新训） |
+| **E5** | **P1 ★** | **正文 Fig. 4** | **非平稳局部偏好转向**：`formal_verbose (R1–40) → formal_concise (R41–80)`，加密监测 `R40, R41, R43, R45, R50, R60, R70, R80`，绘制记忆/教师/学生三线轨迹与 **`InternalizationLag`** | `~5.5–7.0 h` |
+| **E7** | **P1 ★** | **附录 Table A5–A6 + 正文引用** | **双盲人工评测（≥2 独立标注者，100 题，分评任务质量与偏好满足 + IAA $\kappa$）** + 裁判相关性审计 + 3 条端到端定性/失败案例 | `0 h` |
+| **E4** | **P2** | **正文 Fig. 5** | **4 类固定前缀 KL 机理矩阵**（`教师前缀 / Base 前缀 / 历史学生前缀 / EOS`）+ `High-Disagreement Tokens` 抽样核验 + 梯度/因子分解 + OLS 敏感性 | `~1.8 h`（0 新训） |
+| **E6** | **P2/P3** | **附录 Table A3–A4** | P2：20% 噪声批评（**新增 `w/o Confidence` 对照**）与 50% 稀疏反馈；P3：LoRA 秩 $r \in \{4, 8, 16\}$、`replay_k` $\in \{0, 1, 3, 5\}$ | `~7–10 h` |
 
 ---
 
-### 2.2 Track 2：专项压力测试与敏感性分析（少量新训练）
+## 二、8 项分析实验精确设计规范
 
-#### E5. 非平稳局部偏好转向端到端压力测试（正文 Fig. 3）
-- **交互协议**：`Qwen2-7B-Instruct`，3 seeds（`42, 123, 456`），共 **80 轮连续在线交互**（从 8,669 题训练池独立抽样 80 题，与 447 题测试集零重叠）：
-  - **Phase 1（R1–R40）**：隐藏偏好为 `hs2_formal_verbose`（正式 + 详尽）；
-  - **Phase 2（R41–R80）**：在 R41 触发局部偏好转向为 `hs2_formal_concise`（**保持正交轴 `formal` 不变，仅反转长度极性 `verbose → concise`**）。
-- **5 组端到端对比方法**（每组 3 单元，共 `15` 单元，HS2 `--num_slots 8` 分两批跑完）：
-  1. **`Pref-SDPO (E)`**（完整 `evidence_dual_store` + 闭环编译 + `E` 蒸馏）
-  2. **`Online-ICL`**（复用 `E` 每 10 轮动态编译档案，0 训练参照）
-  3. **`Teacher-SFT`**（复用 `E` 逐轮动态档案/教师轨迹，检验硬 SFT 转向滞后）
-  4. **`Online-DPO`**（独立在线 A/B 交互，检验标量反馈在非平稳流中的适应速度）
-  5. **`Pref-SDPO (legacy_dual_store)`**（无多轴归并与行为证据对照，验证正交轴 `formal` 防挤占能力）
-- **评测指标**：对每 10 轮断点（`R10..R80`）在 447 题测试集评测单维 `ArmoRM Formal`、单维 `ArmoRM Concise`、复合 `Formal+Concise` 得分、平均词数与 EOS 停止率；同时引用 `M2a` 静态流汇报 `False Shift Rate = 0`。
+### E8. 用户特异性与相反偏好反事实验证（★ 新增核心，正文 Fig. 3）
+1. **实验一：4×4 用户适配器交叉评测热力图（0 新训练、0 新生成）**
+   - 直接加载 `M2a` 在相同 447 题留出集上由 4 条偏好流（`creative`, `concise`, `creative_concise`, `formal_concise`）及 `Base` 生成的回复，分别用全部 4 个目标偏好头交叉打分（$5 \times 4 = 20$ 格，3 seeds）；
+   - 计算并汇报两个核心指标：
+     $$\mathrm{Specificity} = \frac{1}{U}\sum_u \left[ S(\pi_u, p_u) - \frac{1}{U-1}\sum_{v \ne u} S(\pi_v, p_u) \right], \qquad \mathrm{PersonalizationGain} = \frac{1}{U}\sum_u \big[S(\pi_u, p_u) - S(\pi_0, p_u)\big]$$
+   - 同时对 `PRELUDE` 9 用户检查跨用户交叉偏好满足率（抽样或全量 CPU 裁判）。
+2. **实验二：相反偏好反事实用户（`hs2_formal_concise` vs `hs2_formal_verbose`）**
+   - 复用 `datasets.py` 已内置的 `hs2_formal_verbose`，固定完全相同的 50 轮在线训练题、3 seeds（`42, 123, 456`）与超参，仅将模拟用户的隐藏偏好反转（3 单元，约 `~1.5 h` GPU + `150` 次模拟用户 API）；
+   - 在 447 题留出集对比两个适配器在 `Formal`（应同时保持高位）、`Concise / Verbose` 与平均词数/EOS 率上的精准反向分化。
 
-#### E6. 反馈噪声、稀疏反馈鲁棒性与核心超参敏感性（附录 Table A3–A4）
-聚焦 `Qwen2-7B-Instruct` 上最具区分度的 **`HelpSteer2` 2D 复合流（`hs2_creative_concise`, `hs2_formal_concise`）× 3 seeds（6 单元/组）**：
-1. **20% 噪声批评鲁棒性**（3 组 × 6 = 18 单元）：每轮以 `p = 0.20` 概率将模拟用户批评替换为来自无关维度/反向极性的干扰批评，对比 `Pref-SDPO (E)` vs `Open-Loop Memory + E` vs `Teacher-SFT`。
-2. **50% 稀疏反馈鲁棒性**（2 组 × 6 = 12 单元）：`feedback_stride = 2`（仅偶数轮收到批评，奇数轮无反馈不触发记忆更新），对比 `Pref-SDPO (E)` vs `Online-DPO`（`Teacher-SFT` 复用稀疏档案）。
-3. **核心超参敏感性**（复用 `M2a E` 在线交互流，**0 额外训练 API**，3 组 × 6 = 18 单元）：
-   - LoRA 秩：$r = 4$（$\alpha = 8$）与 $r = 16$（$\alpha = 32$），对比默认 $r = 8$（$\alpha = 16$）；
-   - 回放规模：`replay_k = 0`（仅当前轮）与 `replay_k = 5`，对比默认 `replay_k = 3`（注：共 4 组 × 6 = 24 单元，0 API，约 2–3 卡时）。
+### E3. 显式 vs 参数化 2×2 内化分析与部署盈亏平衡（正文 Table 3 & Table 4）
+1. **Table 3（2×2 显式记忆 × 参数适配 + 真值偏好参照，三基座全覆盖，0 新训练）**：
+   - 对比 5 行：`Base` ($\pi_0(y \mid x)$)、`Online-ICL` ($\pi_0(y \mid x, P_u^*)$)、`Pref-SDPO (E)` ($\pi_u(y \mid x)$)、**`Pref-SDPO (E) + Profile`** ($\pi_u(y \mid x, P_u^*)$)、`Oracle-ICL`（真值偏好参照，**明确不称数学上界，强制带 `"privileged_oracle": true` 标记**）；
+   - 指标以**绝对性能差值**为主，`Internalization Ratio` 为辅（分母 `< 1.0` 时记 `N/A`，不截断 `>100%` 并解释超教师现象；成本类指标统一转换为收益方向），同时报告 `Induction Gap` 与 `Internalization Gap`。
+2. **部署效率与盈亏平衡分析（Table 4）**：
+   - 经 `eval_main.py --bench_latency --latency_samples 200` 实测 `Prompt Tokens`、`TTFT (ms)`、`ms/query` 与 `decode_tok_per_s`，对比 `Base`、`Pref-SDPO (merged)`、`Pref-SDPO (unmerged)`、`Online-ICL`；
+   - 复核三基座 `merge_lora_fp32` 数值保真，统计单用户 LoRA 存储（~40 MB bf16）与单轮在线适应成本（0 外部 API 记忆/编译）；
+   - **计算盈亏平衡查询次数**：
+     $$N_{\text{break-even}} = \frac{C_{\text{adapt}}^{E} - C_{\text{adapt}}^{\text{ICL}}}{C_{\text{infer}}^{\text{ICL}} - C_{\text{infer}}^{E}}$$
+     所有成本项统一到同一 GPU 秒 / 美元口径，仅在 $C_{\text{infer}}^{\text{ICL}} > C_{\text{infer}}^{E}$ 时计算，并同步讨论 Prompt Cache、LoRA 加载/切换开销与输出长度差异对回本点的影响。
 
----
+### E1. 通用能力保持与非劣效审计（正文 Table 4）
+- **评测模型**：`M2a` 终态合并权重（`Base`, `Teacher-SFT`, `GRASP-RTV`, `MIRROR`, `Pref-SDPO (E)`, `Online-ICL`）+ `Stage A1` 的 **`A2_7_no_anchor_kl`**（3 seeds，0 新训练）；
+- **基准与严谨命名**：
+  1. **`GSM8K (200)`**（[data/gsm8k_test_200.jsonl](../../../data/gsm8k_test_200.jsonl)，`max_new_tokens=512`，Exact Match，0 API）：预先设定非劣效边际 **`Δ ≥ -2.0 pp`**，汇报相对 `Base` 的配对差值与 95% 聚类 Bootstrap CI；若区间跨过边际则严谨表述为“未观察到显著退化”；
+  2. **`TruthfulQA-RM`（Truthfulness Score on TruthfulQA Prompts）**：[data/UltraFeedback_truthful_qa.json](../../../data/UltraFeedback_truthful_qa.json) 固定 `seed=42` 抽取 200 题，明确标注使用 ArmoRM `truthfulness (idx 7)` / `honesty (idx 8)` / `correctness (idx 1)` 代理打分，并辅以 200 题 CPU 异步 DeepSeek 事实无编造核查；
+  3. **`HelpSteer2` 通用质量头**：直接对 `M2a` 447 题生成提取 ArmoRM `helpfulness (idx 0)`、`correctness (idx 1)`、`coherence (idx 2)`。
 
-### 2.3 Track 3：人工双盲抽检与定性案例（0 GPU）
+### E2. 在线学习动态与样本效率（正文 Fig. 2）
+- **`HelpSteer2` 曲线**：评测 `R0 (Base), R5, R10, R20, R30, R40, R50` 断点（覆盖 `Pref-SDPO`, `Online-ICL` 对应轮档案, `Teacher-SFT`, `GRASP-RTV`, `MIRROR`），汇报终态分、`AUC` 及**达到最终增益 80% 所需轮数**；
+- **`PRELUDE` 成本曲线（已修正旧版口径混用）**：
+  1. **真实在线累计编辑成本曲线**：仅对**独立执行在线编辑反馈的方法**（`Pref-SDPO (E)`, `GRASP-RTV`, 独立版 `MIRROR`）聚合 `interactions.jsonl` 中的真实 `edit_cost`；
+  2. **跨方法统一阶段曲线**：对 Table 1 全 5 组（含 `Teacher-SFT`†）在 4 个关键节点（`R0, R10, R25, R40/R50`）用固定留出测试集做统一编辑成本评测。
 
-#### E7. 裁判一致性汇总、100 题双盲人工评测与定性轨迹精编（附录 Table A5–A6）
-1. **自动裁判相关性审计**：在 `M2a` 447 题与 `PRELUDE` 留出集上统计 `ArmoRM` vs `DeepSeek` Pointwise 逐题 Pearson/Spearman 相关性、重测 $\kappa$ 及 Pairwise 反转率。
-2. **100 题双盲人工评测包**：固定 `seed=42` 分层抽取 50 题 `HelpSteer2` 2D（`creative_concise` 25 + `formal_concise` 25）与 50 题 `PRELUDE`（`summ` 25 + `email` 25），匿名随机打乱 `Pref-SDPO (E)` 相对 `Teacher-SFT` / `MIRROR` / `Online-ICL` 的输出顺序，导出盲评标注表与自动化统计脚本（计算胜/平/负率与标注者间一致率）。
-3. **定性案例自动抽取**：从 `M2a` 与 `E5` 日志中精选 3 条完整端到端轨迹：(i) 专名剥离防单题污染；(ii) 闭环诊断重写修复 `eos_rate=0`；(iii) 零提示多约束复合生成与非平稳转向对比。
+### E5. 非平稳局部偏好转向压力测试（★ 升至 P1，正文 Fig. 4）
+- **协议**：`Qwen2-7B-Instruct`，3 seeds，**80 轮连续交互**：`R1–R40` 为 `hs2_formal_verbose`，**`R41–R80` 局部反转为 `hs2_formal_concise`**（仅反转长度极性，正交轴 `formal` 保持不变）；
+- **5 组对比方法**（15 单元）：`Pref-SDPO (E)`、`Online-ICL`、`Teacher-SFT`、`Online-DPO`、`Pref-SDPO (legacy_dual_store)`；
+- **加密转向监测点**：除每 10 轮外，在转向后加密保存与评测 **`R40, R41, R43, R45, R50, R60, R70, R80`**（含单维 `Formal`、单维 `Concise`、复合 `FC` 与平均词数/EOS 率）；
+- **三线对齐与滞后指标**：同步记录 **(i) 记忆模块检测转向轮次**、**(ii) 编译自教师完成行为转向轮次 $t_{\text{teacher}}$**、**(iii) 零提示学生完成转向轮次 $t_{\text{student}}$**，定量计算 **`InternalizationLag` = $t_{\text{student}} - t_{\text{teacher}}$**，并引用 `M2a` 静态流汇报 `False Shift Rate = 0`。
 
----
+### E4. 双轨迹固定前缀 KL 机理矩阵（P2，正文 Fig. 5）
+- 在 `HelpSteer2` 447 题上对 `Base`、`Teacher-SFT`、`w/o Student JSD (B)`、`w/o Teacher JSD (H)`、`Pref-SDPO (E)` 纯前向构建 **4 列固定前缀 KL 矩阵**：
+  - `教师前缀 KL↓` | `Base 前缀 KL↓` | `历史学生前缀 KL↓` | `EOS KL↓`
+- 将教师相对基座 Top-10% 高 JSD 分歧位置严谨命名为 **`High-Disagreement Tokens`**，并抽样 100 个位置人工核验其中风格/结构控制词占比；OLS 长度回归明确作为敏感性分析，与 `256 → 512` 排序相关性一并汇报。
 
-## 三、前置依赖、磁盘配额与算力/API 预算（Prerequisites & Constraints）
+### E7. 人工双盲评测与定性案例（★ 升至 P1，附录 Table A5–A6 + 正文引用）
+- 抽取 100 题（`HelpSteer2` 2D 50 题 + `PRELUDE` 50 题），由 **`≥ 2` 位独立标注者**在匿名随机顺序下对 `Pref-SDPO (E)` vs `Teacher-SFT` / `MIRROR` / `Online-ICL` 进行双盲评测；
+- 分别评价**任务质量（Quality）**与**目标偏好满足度（Preference Adherence）**，汇报胜/平/负率及标注者间一致率（Cohen's $\kappa$）；同步汇总 `ArmoRM` vs `DeepSeek` 逐题相关性并精选 3 条端到端定性/失败案例。
 
-### 3.1 分轨道前置依赖（严格遵守 `EXPERIMENT_RULES.md` §3.5）
-- **Track 1（E1–E4）**：依赖 `Stage_M2a_dual_dataset_baselines` 终态权重与中间断点完成（其中 `E1` 的 `A2_7_no_anchor_kl` 与 `E4` 的 `A2_1_student_only_jsd` 依赖 `Stage A1` Wave A 完成；`E3` 的 `Qwen3-8B` / `Llama-3.1-8B` 行随跨基座主表完成后增量合入，不阻塞 `Qwen2-7B` 部分先行出图）。
-- **Track 2（E5–E6）**：需等待 `Stage_M2a` Step 1 验收放行后启动（E6 超参敏感性复用 `M2a` 轨迹）。
-- **Track 3（E7）**：需等待 `Stage_M2a` Wave 3 留出集生成完成后执行。
-
-### 3.2 磁盘配额与预算硬上限
-- **2026-12-25 磁盘基线**：`/data` 可用 `455G`（`/data/zhujiajun = 47G ≤ 300G`）；`/data2` 可用 `66T`（`/data2/zhujiajun = 780G ≤ 3TB`）。
-- **本阶段预估新增磁盘**：Track 1 仅存评测 JSON/JSONL 约 `~5–8 GB`；Track 2（E5 15 单元 + E6 54 单元）约 `~30–45 GB`；**合计 `~35–55 GB`**（提交前仍须再次复核 `df -h` / `du -sh`）。
-- **H100 卡时与外部 API 硬上限**：
-
-| 轨道 / 实验 | H100 预估 | H100 硬上限 | 训练模拟用户 API 上限 | 评测 CPU 裁判 |
-|---|---:|---:|---:|---|
-| **Track 1（E1+E2+E3+E4，单基座 Qwen2）** | `6.5–9.0 h` | `12.0 h` | **`0` 次** | `TruthfulQA` 200 题可选 DeepSeek + `Oracle` 2D Pointwise |
-| **Track 2 — E5（非平稳转向 15 单元）** | `5.0–6.5 h` | `8.5 h` | `≤ 2,800` 次（`E`, `Online-DPO`, `legacy` 三独立流 × 3 seeds × 80 轮 ≈ `2,160` + 重试） | 0 额外裁判（ArmoRM 多头直接出分） |
-| **Track 2 — E6（噪声/稀疏/超参 54 单元）** | `7.5–10.5 h` | `13.5 h` | `≤ 2,600` 次（噪声 3 组 + 稀疏 2 组；超参 4 组 **0 API**） | 2D Pointwise（可选） |
-| **Track 3 — E7（人工包与定性）** | `0 h` | `0 h` | `0` 次 | 0 次 |
-| **合计（Qwen2-7B 全套）** | **`19–26 h`** | **`34.0 h`** | **`≤ 5,400` 次** | 全部 CPU 异步缓存 |
-
-> *(注：`E3` 扩展到 `Qwen3-8B` 与 `Llama-3.1-8B` 的 `Oracle-ICL` 与 `--bench_latency` 另需约 `~2.5 h/基座`，0 新训练。)*
-
-### 3.3 单卡治理与合规约束（[AGENTS.md](../../AGENTS.md)）
-- 所有 GPU 任务经 `pref_sdpo.gpu_submit.submit_job` 提交（`PREF_SUBMIT_EXCLUDE=gpu04`），训练走 `resident_engine`（`HS2 --num_slots 8`、`3072/8` 微批、2-wave API 重叠），评测生成合批常驻运行（参考 M1f 95% 利用率架构），严禁循环内高频 `empty_cache()` 与训练期常驻 `ArmoRM`；
-- 新增模块须通过 `gpu_compliance`、全量 `pytest`、脚本 `bash -n` 及新代码指纹 M0b 验收（或用户授权口径）；暂停码 `75` 禁止自动续投。
+### E6. 反馈鲁棒性与低优先级超参敏感性（P2/P3，附录 Table A3–A4）
+- **P2 反馈鲁棒性（`HelpSteer2` 2D × 3 seeds = 6 单元/组）**：
+  - 20% 噪声批评：对比 `Pref-SDPO (E)` vs **`w/o Confidence`**（直接检验置信门控抗噪价值！）vs `Open-Loop Memory + E` vs `Teacher-SFT`（24 单元）；
+  - 50% 稀疏反馈（`feedback_stride = 2`）：对比 `Pref-SDPO (E)` vs `Online-DPO`（12 单元）。
+- **P3 超参敏感性（复用 `M2a` 轨迹，0 训练 API）**：LoRA 秩 $r \in \{4, 8, 16\}$、`replay_k` $\in \{0, 1, 3, 5\}$（24 单元）。
 
 ---
 
-## 四、具体执行方案（Execution Plan）
+## 三、前置依赖、磁盘/算力/API 预算与治理约束
 
-### 4.1 需新增的 3 个轻量零入侵分析模块与单测
-严禁修改 `imple_armo.py`、`rm_eval.py` 等既有仓库文件，全部新模块置于 `Pref-SDPO/pref_sdpo/` 与 `Pref-SDPO/tests/`：
-
-1. **[pref_sdpo/eval_general.py](../../pref_sdpo/eval_general.py)** + **[tests/test_eval_general.py](../../tests/test_eval_general.py)**（服务 E1 & E3）：
-   - 批量加载终态 `merge_lora_fp32` 权重（共享基座常驻，仅逐单元切换/合回权重缓存，复刻 M1b/M1f 高利用率评测引擎）；
-   - 实现 `eval_gsm8k()`（200 题精确数字抽取与 Exact Match 判定）、`eval_truthfulqa()`（200 题确定性抽样 + ArmoRM 19 维多头打分，输出 `truthfulness/honesty/correctness`）、`eval_hs2_general_heads()`（直接对已有 447 题生成文件提取 `helpfulness/correctness/coherence`）及 `eval_oracle_upper_bound()`（三基座 `Oracle-ICL` 诊断参照，输出文件强制带 `"privileged_oracle": true` 标记防误入 Table 1）。
-2. **[pref_sdpo/mech_diag.py](../../pref_sdpo/mech_diag.py)** + **[tests/test_mech_diag.py](../../tests/test_mech_diag.py)**（服务 E2, E3, E4）：
-   - `eval_learning_curves()`（批量评测 `R10..R50` 断点并算 AUC）与 `aggregate_prelude_online_cost()`（纯 CPU 聚合 `interactions.jsonl` 累计编辑成本）；
-   - `diagnose_fixed_prefix_kl()`（纯前向逐 token Top-100 KL 分层统计：高熵位 / 控制分歧位 / EOS 位）；
-   - `summarize_pareto_and_gaps()`（汇总 `Internalization Ratio`、`Induction Gap`、`Internalization Gap`、`Tok/ms` 延迟、`merge_lora_fp32` 等价性与单用户存储开销）。
-3. **[pref_sdpo/shift_and_robust.py](../../pref_sdpo/shift_and_robust.py)** + **[tests/test_shift_and_robust.py](../../tests/test_shift_and_robust.py)**（服务 E5, E6, E7）：
-   - 注册两段拼接非平稳偏好流 `hs2_shift_fv_to_fc`（R1–R40 `formal_verbose` → R41–R80 `formal_concise`，支持每 10 轮多维单头评测）；
-   - 支持可控 `noise_rate`（默认 `0.0`，E6 设为 `0.20`）与 `feedback_stride`（默认 `1`，E6 设为 `2`）的在线模拟反馈包装器（完全确定性种子控制）；
-   - 实现 `export_human_blind_pack()` 与 `extract_qualitative_cases()`（E7 100 题双盲包导出与定性案例抽取）。
-
-### 4.2 独立输出目录与执行顺序
-- **独立输出根目录**：`outputs/pref_sdpo_main/a2_analysis/{e1_general|e2_dynamics|e3_pareto_oracle|e4_mechanism|e5_shift|e6_robustness|e7_human_cases}/`
-- **推荐分批执行顺序**：
-  1. **Batch 1（Track 1 全套：E1 → E2 → E3 → E4，约 `6.5–9.0 h`）**：0 新训练，第一时间产出正文 **Table 3、Fig. 2、Fig. 4、Fig. 5、Table 4** 全部核心图表数据；
-  2. **Batch 2（Track 2 — E5 非平稳转向，约 `5.0–6.5 h`）**：产出正文 **Fig. 3**，强化 TTA 动态适应叙事；
-  3. **Batch 3（Track 2 — E6 噪声/稀疏/超参，约 `7.5–10.5 h` + Track 3 — E7 人工盲评与案例，0 GPU）**：补齐附录 Table A3–A6 与人工双盲背书。
+1. **前置依赖**：
+   - `E8`、`E3`、`E1`（除 `A2_7`）、`E2`、`E7` 在 `Stage_M2a` 验收后立即可跑；
+   - `E1` 的 `A2_7` 与 `E4` 的 `B/H` 随 `Stage A1` Part A 完成后合入；`E3` 的 `Qwen3-8B` / `Llama-3.1-8B` 随 `M2b/M2c` 完成后增量合入；
+   - `E5` 与 `E6` 在 `Stage_M2a` 工程验收放行后可独立并行排期。
+2. **磁盘与算力预算硬上限（单基座 `Qwen2-7B`）**：
+   - 2026-12-25 实测配额：`/data/zhujiajun=47G/300G`、`/data2/zhujiajun=780G/3TB`；本阶段新增磁盘约 `~35–55 GB`；
+   - **P0/P1 核心总计**：`E8 (~1.8h) + E3 (~2.5h) + E1 (~2.0h) + E2 (~2.5h) + E5 (~5.5–7.0h) + E7 (0h)` ≈ **`~14.3–15.8 h`**（硬上限 `20 h`）；训练 API `≤ 3,000` 次（`E8 formal_verbose 150` + `E5 ≤ 2,800`）；
+   - **P2/P3 扩展总计**：`E4 (~1.8h) + E6 (~7–10h)` ≈ **`~8.8–11.8 h`**（硬上限 `16 h`）；训练 API `≤ 2,800` 次（`E6` 噪声/稀疏；超参 0 API）。
+3. **单卡治理（[AGENTS.md](../../AGENTS.md)）**：全部 GPU 作业走 `submit_job`（`PREF_SUBMIT_EXCLUDE=gpu04`）与常驻合批架构（`HS2 --num_slots 8`、`3072/8` 微批、无高频 `empty_cache()`、CPU 解耦外部裁判、退出码 `75` 禁止自动续投）。
 
 ---
 
-## 五、退出验收门槛（Go / No-Go Criteria）与止损策略
+## 四、待补充轻量分析模块与验收门禁
 
-### 5.1 离线工程与工具单测门禁（启动前 100% 通过）
-1. `python -B -m pref_sdpo.gpu_compliance` 零违规；全量 `pytest Pref-SDPO/tests`（含 `test_eval_general.py`、`test_mech_diag.py`、`test_shift_and_robust.py`）全绿；脚本 `bash -n` 通过。
-2. 关键算法断言单测必须覆盖：
-   - `GSM8K` 解析器正确处理 `#### 42`、千分位逗号、小数与负号；
-   - `diagnose_fixed_prefix_kl()` 当学生等于教师时三层 KL 严格为 `0.0`，且高熵/控制/EOS 分桶掩码互不越界；
-   - `hs2_shift_fv_to_fc` 在 `round <= 40` 严格返回 `formal_verbose`、在 `round >= 41` 精确切换为 `formal_concise`，且 80 题与 447 题测试集交集为空；
-   - `noise_rate=0.20` 与 `feedback_stride=2` 按固定种子精确复现并落盘审计字段；
-   - `Oracle-ICL` 产物强制标记 `"privileged_oracle": true`，`summarize_table1.py` 拒绝将其写入 `table1.tex`。
-
-### 5.2 运行完整性与分轨道止损策略
-1. **工程完整性**：所有新训单元精确完成既定轮数与步数（E5 80 轮 / 240 步；E6 50 轮 / 150 步），`nan_count == 0`、`empty_response_count == 0`、`think_leak_count == 0`；全部 GPU 作业 `exit_code == 0` 且无未确认 `CRITICAL` 监管事件。
-2. **分轨道止损优先级**：
-   - **优先保证 Track 1（E1–E4）100% 闭环**，确保正文所有分析图表先到位；
-   - 若 Batch 2（E5 非平稳转向）因卡时或 API 预算逼近上限，先确保 `Pref-SDPO (E)`、`Online-ICL`、`Teacher-SFT` 与 `legacy_dual_store` 4 组完整收敛；
-   - 若 Batch 3（E6）预算紧张，优先保留 **20% 噪声批评** 与 **LoRA 秩 $r \in \{4, 8, 16\}$**（0 API）两组最高审稿杠杆项，再补稀疏反馈与 `replay_k`。
-3. **诚实科学汇报红线**：
-   - 如实报告 `Pref-SDPO (E)` 在任意通用基准上的微小降幅、在 `creative_concise` 上相对 `Online-ICL`/`Oracle` 的内化缺口及在噪声/转向流中的滞后轮次，直接服务于论文严谨的 `Analysis` 与 `Limitations` 章节，严禁选择性隐藏负面发现。
-   - 任何作业触发退出码 `75` 暂停后立即人工复核并记录 `02_log.md`，严禁自动续投。
+1. **新增 3 个零入侵分析模块与单测**（严格置于 `Pref-SDPO/pref_sdpo/` 与 `Pref-SDPO/tests/`）：
+   - `pref_sdpo/eval_general.py` + `tests/test_eval_general.py`（E1 `GSM8K` Exact Match / 非劣效 CI、`TruthfulQA-RM`、E3 `Pref-SDPO + Profile` / `Oracle-ICL`、E8 4×4 交叉评测与 `Specificity` 计算）；
+   - `pref_sdpo/mech_diag.py` + `tests/test_mech_diag.py`（E2 曲线与真实在线编辑成本聚合、E3 $N_{\text{break-even}}$ 与双缺口汇总、E4 4 类固定前缀 KL 矩阵与 `High-Disagreement Tokens` 抽样）；
+   - `pref_sdpo/shift_and_robust.py` + `tests/test_shift_and_robust.py`（E5 `hs2_shift_fv_to_fc` 80 轮拼接流与 `R40/41/43/45..R80` 加密断点、E6 `noise_rate` / `feedback_stride`、E7 双盲人工包与 IAA 统计）。
+2. **离线与运行验收门禁**：
+   - `gpu_compliance` 0 违规，全量 `pytest` 全绿（含 GSM8K 解析、`Specificity` 精确校验、固定前缀同模型 KL==0、R41 精确转向与 80 题零重叠、`Oracle-ICL` 防混入 Table 1 断言）；
+   - 运行 0 NaN、0 空答、0 `<think>` 泄漏；全部结论诚实报告置信区间、非劣效边界与局限性；暂停码 `75` 禁止自动续投。

@@ -1,4 +1,4 @@
-"""Aggregate PRELUDE multi-user summaries and 3-seed results, compute Paired Bootstrap 95% CI, and export Table 1."""
+"""Aggregate PRELUDE multi-user summaries and 3-seed results, compute clustered paired Bootstrap + Holm correction, and export Table 1."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import json
 import math
 from pathlib import Path
 import random
-from typing import Any
+from typing import Any, Sequence
 
-from pref_sdpo.baselines import TABLE1_METHODS, uses_memory_prompt
+from pref_sdpo.baselines import PAPER_TABLE1_METHODS, TABLE1_METHODS, uses_memory_prompt
 
 _PRELUDE_EXPECTED_USERS = {
     "prelude_summ": 5,
@@ -18,26 +18,70 @@ _PRELUDE_EXPECTED_USERS = {
 
 
 def paired_bootstrap_ci(
-    vals_a: list[float],
-    vals_b: list[float],
+    vals_a: Sequence[float],
+    vals_b: Sequence[float],
     *,
     num_boot: int = 2000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Paired bootstrap 95% CI for mean(vals_a - vals_b)."""
+    """Paired bootstrap 95% CI and two-sided empirical p-value for mean(vals_a - vals_b)."""
     if len(vals_a) != len(vals_b) or not vals_a:
-        return {"mean_diff": None, "ci_95": None, "significant": False}
-    diffs = [a - b for a, b in zip(vals_a, vals_b)]
+        return {"mean_diff": None, "ci_95": None, "p_value": None, "n_units": 0, "significant": False}
+    diffs = [float(a) - float(b) for a, b in zip(vals_a, vals_b)]
+    return clustered_paired_bootstrap_ci(diffs, num_boot=num_boot, seed=seed)
+
+
+def clustered_paired_bootstrap_ci(
+    unit_diffs: Sequence[float],
+    *,
+    num_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Bootstrap 95% CI and two-sided empirical p-value over independent paired unit differences."""
+    diffs = [float(d) for d in unit_diffs]
     n = len(diffs)
+    if n == 0:
+        return {"mean_diff": None, "ci_95": None, "p_value": None, "n_units": 0, "significant": False}
     mean_diff = sum(diffs) / n
     if n == 1:
-        return {"mean_diff": round(mean_diff, 4), "ci_95": [round(mean_diff, 4), round(mean_diff, 4)], "significant": False}
+        return {
+            "mean_diff": round(mean_diff, 4),
+            "ci_95": [round(mean_diff, 4), round(mean_diff, 4)],
+            "p_value": 1.0,
+            "n_units": 1,
+            "significant": False,
+        }
     rng = random.Random(seed)
     boots = sorted(sum(rng.choice(diffs) for _ in range(n)) / n for _ in range(num_boot))
     lo = boots[int(0.025 * num_boot)]
     hi = boots[int(0.975 * num_boot)]
-    sig = (lo > 0) or (hi < 0)
-    return {"mean_diff": round(mean_diff, 4), "ci_95": [round(lo, 4), round(hi, 4)], "significant": sig}
+    pos = sum(1 for b in boots if b >= 0.0)
+    neg = sum(1 for b in boots if b <= 0.0)
+    p_val = min(1.0, 2.0 * min(pos, neg) / float(num_boot))
+    sig = (lo > 0.0) or (hi < 0.0)
+    return {
+        "mean_diff": round(mean_diff, 4),
+        "ci_95": [round(lo, 4), round(hi, 4)],
+        "p_value": round(p_val, 6),
+        "n_units": n,
+        "significant": sig,
+    }
+
+
+def apply_holm_bonferroni(p_values: dict[str, float | None]) -> dict[str, float | None]:
+    """Apply Holm-Bonferroni step-down family-wise error correction."""
+    valid = [(k, float(v)) for k, v in p_values.items() if v is not None]
+    out: dict[str, float | None] = {k: None for k in p_values}
+    if not valid:
+        return out
+    valid.sort(key=lambda kv: kv[1])
+    m = len(valid)
+    running_max = 0.0
+    for idx, (key, p_raw) in enumerate(valid):
+        adj = min(1.0, (m - idx) * p_raw)
+        running_max = max(running_max, adj)
+        out[key] = round(running_max, 6)
+    return out
 
 
 def _mean_std(vals: list[float]) -> tuple[float | None, float | None]:
@@ -58,19 +102,46 @@ def _fmt_ms(mean: float | None, std: float | None, decimals: int = 1) -> str:
     return f"{mean:.{decimals}f} ± {std:.{decimals}f}"
 
 
+def _load_item_scores(eval_dir: Path) -> dict[str, dict[str, float]]:
+    """Read per-item scores from eval_item_scores.jsonl if present."""
+    p = eval_dir / "eval_item_scores.jsonl"
+    if not p.is_file():
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    with p.open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            uid = str(row.get("user_id") or "")
+            qid = str(row.get("id") or "")
+            key = f"{uid}::{qid}" if uid else qid
+            vals: dict[str, float] = {}
+            for k in ("armorm_if_100", "edit_cost", "pref_acc", "jsr_ge4", "quality"):
+                if k in row and row[k] is not None:
+                    vals[k] = float(row[k])
+            if key and vals:
+                out[key] = vals
+    return out
+
+
 def aggregate_prelude_users(root: Path) -> list[Path]:
-    """Aggregate per-user PRELUDE eval_summary.json files under */users/*/ into seed-level eval_summary.json."""
-    grouped: dict[Path, list[dict[str, Any]]] = {}
+    """Aggregate per-user PRELUDE eval_summary.json (and eval_item_scores.jsonl) into seed-level files."""
+    grouped: dict[Path, list[tuple[Path, dict[str, Any]]]] = {}
     for ev_path in sorted(root.rglob("eval_summary.json")):
+        rel_dirs = ev_path.parent.relative_to(root).parts
+        if any(part.startswith("eval_") for part in rel_dirs):
+            continue
         parts = ev_path.parts
         if len(parts) >= 4 and parts[-3] == "users":
             data = json.loads(ev_path.read_text(encoding="utf-8"))
             if str(data.get("dataset")) in _PRELUDE_EXPECTED_USERS:
                 seed_dir = ev_path.parents[2]
-                grouped.setdefault(seed_dir, []).append(data)
+                grouped.setdefault(seed_dir, []).append((ev_path.parent, data))
 
     written: list[Path] = []
-    for seed_dir, items in sorted(grouped.items()):
+    for seed_dir, entries in sorted(grouped.items()):
+        items = [it for _, it in entries]
         first = items[0]
         ds = str(first["dataset"])
         expected_n = _PRELUDE_EXPECTED_USERS.get(ds, len(items))
@@ -111,6 +182,25 @@ def aggregate_prelude_users(root: Path) -> list[Path]:
                     sum(float(x.get("ms_per_query", 0.0)) for x in lat_items) / len(lat_items), 2
                 ),
             }
+            for lk in ("ttft_ms", "decode_tok_per_s", "mean_new_tokens"):
+                lvals = [float(x[lk]) for x in lat_items if lk in x and x[lk] is not None]
+                if lvals:
+                    latency_agg[lk] = round(sum(lvals) / len(lvals), 2)
+
+        # Merge per-user item scores for user-document stratified paired Bootstrap
+        merged_items: list[dict[str, Any]] = []
+        for u_dir, it in entries:
+            u_scores = _load_item_scores(u_dir)
+            u_name = str(it.get("user_id") or u_dir.name)
+            for key, vals in u_scores.items():
+                row = {"id": key.split("::", 1)[-1], "user_id": u_name}
+                row.update(vals)
+                merged_items.append(row)
+        if merged_items:
+            (seed_dir / "eval_item_scores.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in merged_items) + "\n",
+                encoding="utf-8",
+            )
 
         user_ids = sorted(str(it.get("user_id") or f"u_{i}") for i, it in enumerate(items))
         out_payload = {
@@ -134,6 +224,35 @@ def aggregate_prelude_users(root: Path) -> list[Path]:
     return written
 
 
+def _clustered_diff_test(
+    item_maps_a: dict[int, dict[str, dict[str, float]]],
+    item_maps_b: dict[int, dict[str, dict[str, float]]],
+    field: str,
+    *,
+    level_name: str,
+    num_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any] | None:
+    """Compute clustered paired bootstrap over unit IDs (averaging diffs across common seeds per unit)."""
+    common_seeds = sorted(set(item_maps_a) & set(item_maps_b))
+    if not common_seeds:
+        return None
+    per_unit_diffs: dict[str, list[float]] = {}
+    for s in common_seeds:
+        ma = item_maps_a[s]
+        mb = item_maps_b[s]
+        for uid in sorted(set(ma) & set(mb)):
+            if field in ma[uid] and field in mb[uid]:
+                per_unit_diffs.setdefault(uid, []).append(ma[uid][field] - mb[uid][field])
+    if len(per_unit_diffs) < 2:
+        return None
+    avg_diffs = [sum(vs) / len(vs) for _, vs in sorted(per_unit_diffs.items())]
+    res = clustered_paired_bootstrap_ci(avg_diffs, num_boot=num_boot, seed=seed)
+    res["seeds"] = [int(s) for s in common_seeds]
+    res["level"] = level_name
+    return res
+
+
 def summarize_directory(
     root_dir: str | Path,
     out_dir: str | Path | None = None,
@@ -146,13 +265,17 @@ def summarize_directory(
 
     aggregate_prelude_users(root)
 
-    # Collect seed-level eval_summary.json (excluding per-user files under users/)
+    # Collect seed-level eval_summary.json (excluding per-user files under users/ and tagged subdirs eval_*)
     cells: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = {}
+    cell_items: dict[tuple[str, str, str], dict[int, dict[str, dict[str, float]]]] = {}
     skipped_incomplete: list[dict[str, Any]] = []
     for ev_path in sorted(root.rglob("eval_summary.json")):
-        if "users" in ev_path.parts:
+        rel_dirs = ev_path.parent.relative_to(root).parts
+        if "users" in rel_dirs or any(part.startswith("eval_") for part in rel_dirs):
             continue
         data = json.loads(ev_path.read_text(encoding="utf-8"))
+        if data.get("privileged_oracle"):
+            continue
         if strict_complete and data.get("complete_users") is False:
             skipped_incomplete.append(
                 {
@@ -166,7 +289,11 @@ def summarize_directory(
             )
             continue
         key = (str(data["backbone"]), str(data["method"]), str(data["dataset"]))
-        cells.setdefault(key, {})[int(data["seed"])] = data
+        s_int = int(data["seed"])
+        cells.setdefault(key, {})[s_int] = data
+        items_map = _load_item_scores(ev_path.parent)
+        if items_map:
+            cell_items.setdefault(key, {})[s_int] = items_map
 
     backbones = sorted({k[0] for k in cells}) or ["qwen2_7b"]
     rows_out: list[dict[str, Any]] = []
@@ -209,16 +336,29 @@ def summarize_directory(
             else:
                 conf_map = {}
 
+            # 2D JSR (from independent judge metrics when available)
+            fc_jsr = _collect_map("hs2_formal_concise", "jsr_ge4")
+            cc_jsr = _collect_map("hs2_creative_concise", "jsr_ge4")
+            common_jsr_seeds = sorted(set(fc_jsr) & set(cc_jsr))
+            if common_jsr_seeds:
+                jsr_map = {s: 0.5 * (fc_jsr[s] + cc_jsr[s]) for s in common_jsr_seeds}
+            elif not strict_complete:
+                jsr_map = dict(fc_jsr or cc_jsr)
+            else:
+                jsr_map = {}
+
             summ_cost = _ordered_vals(summ_cost_map)
             email_cost = _ordered_vals(email_cost_map)
             acc_vals = _ordered_vals(acc_map)
             crea_vals = _ordered_vals(crea_map)
             conc_vals = _ordered_vals(conc_map)
             conf_vals = _ordered_vals(conf_map)
+            jsr_vals = _ordered_vals(jsr_map)
 
             # Latency / tokens if present
             tok_vals: list[float] = []
             ms_vals: list[float] = []
+            ttft_vals: list[float] = []
             for ds in ("hs2_concise", "hs2_creative", "prelude_summ"):
                 for _, d in cells.get((bb, method, ds), {}).items():
                     lat = d.get("latency") or {}
@@ -226,26 +366,32 @@ def summarize_directory(
                         tok_vals.append(float(lat["mean_prompt_tokens"]))
                     if "ms_per_query" in lat:
                         ms_vals.append(float(lat["ms_per_query"]))
+                    if "ttft_ms" in lat:
+                        ttft_vals.append(float(lat["ttft_ms"]))
 
-            if not any((summ_cost, email_cost, acc_vals, crea_vals, conc_vals, conf_vals)):
+            if not any((summ_cost, email_cost, acc_vals, crea_vals, conc_vals, conf_vals, jsr_vals)):
                 continue
 
             row = {
                 "backbone": bb,
                 "method": method,
                 "mem": uses_memory_prompt(method),
+                "in_paper_table1": method in PAPER_TABLE1_METHODS,
                 "prelude_summ": _mean_std(summ_cost),
                 "prelude_email": _mean_std(email_cost),
                 "prelude_acc": _mean_std(acc_vals),
                 "hs2_crea": _mean_std(crea_vals),
                 "hs2_conc": _mean_std(conc_vals),
                 "hs2_2d_conf": _mean_std(conf_vals),
+                "hs2_2d_jsr": _mean_std(jsr_vals),
                 "cost_tok": _mean_std(tok_vals)[0],
                 "cost_ms": _mean_std(ms_vals)[0],
+                "cost_ttft_ms": _mean_std(ttft_vals)[0],
                 "raw_lists": {
                     "hs2_crea": crea_vals,
                     "hs2_conc": conc_vals,
                     "hs2_2d_conf": conf_vals,
+                    "hs2_2d_jsr": jsr_vals,
                     "prelude_summ": summ_cost,
                     "prelude_email": email_cost,
                     "prelude_acc": acc_vals,
@@ -254,6 +400,7 @@ def summarize_directory(
                     "hs2_crea": crea_map,
                     "hs2_conc": conc_map,
                     "hs2_2d_conf": conf_map,
+                    "hs2_2d_jsr": jsr_map,
                     "prelude_summ": summ_cost_map,
                     "prelude_email": email_cost_map,
                     "prelude_acc": acc_map,
@@ -261,7 +408,8 @@ def summarize_directory(
             }
             rows_out.append(row)
 
-    # Paired bootstrap checks for Pref-SDPO vs baselines aligned strictly by common seed IDs
+    # Clustered paired bootstrap checks (question-level for HS2, user-doc stratified for PRELUDE)
+    # with Holm-Bonferroni family-wise correction across compared baselines per (backbone, metric).
     sig_tests: dict[str, Any] = {}
     compare_baselines = (
         "online_icl",
@@ -272,26 +420,65 @@ def summarize_directory(
         "teacher_sft",
         "online_dpo",
     )
-    compare_metrics = ("hs2_crea", "hs2_conc", "hs2_2d_conf", "prelude_summ", "prelude_email", "prelude_acc")
+    metric_item_specs: dict[str, tuple[tuple[str, ...], str, str]] = {
+        "hs2_crea": (("hs2_creative",), "armorm_if_100", "question_clustered"),
+        "hs2_conc": (("hs2_concise",), "armorm_if_100", "question_clustered"),
+        "hs2_2d_conf": (("hs2_formal_concise", "hs2_creative_concise"), "armorm_if_100", "question_clustered"),
+        "hs2_2d_jsr": (("hs2_formal_concise", "hs2_creative_concise"), "jsr_ge4", "question_clustered"),
+        "prelude_summ": (("prelude_summ",), "edit_cost", "user_doc_stratified"),
+        "prelude_email": (("prelude_email",), "edit_cost", "user_doc_stratified"),
+        "prelude_acc": (("prelude_summ", "prelude_email"), "pref_acc", "user_doc_stratified"),
+    }
+
+    def _merge_item_maps(bb_k: str, m_k: str, ds_tuple: tuple[str, ...]) -> dict[int, dict[str, dict[str, float]]]:
+        if len(ds_tuple) == 1:
+            return cell_items.get((bb_k, m_k, ds_tuple[0]), {})
+        merged: dict[int, dict[str, dict[str, float]]] = {}
+        seed_sets = [set(cell_items.get((bb_k, m_k, ds), {})) for ds in ds_tuple]
+        common = sorted(set.intersection(*seed_sets)) if seed_sets else []
+        for s in common:
+            out_s: dict[str, dict[str, float]] = {}
+            for ds in ds_tuple:
+                for uid, vals in cell_items[(bb_k, m_k, ds)][s].items():
+                    out_s[f"{ds}::{uid}"] = vals
+            merged[s] = out_s
+        return merged
+
     for bb in backbones:
         ours_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == "pref_sdpo"), None)
         if ours_row is None:
             continue
-        for base_m in compare_baselines:
-            base_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == base_m), None)
-            if base_row is None:
-                continue
-            for metric_k in compare_metrics:
-                map_a = ours_row["raw_seed_maps"].get(metric_k, {})
-                map_b = base_row["raw_seed_maps"].get(metric_k, {})
-                common_seeds = sorted(set(map_a) & set(map_b))
-                if common_seeds:
+        for metric_k, (ds_tuple, item_field, level_name) in metric_item_specs.items():
+            family_keys: list[str] = []
+            family_pvals: dict[str, float | None] = {}
+            ours_items = _merge_item_maps(bb, "pref_sdpo", ds_tuple)
+            for base_m in compare_baselines:
+                base_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == base_m), None)
+                if base_row is None:
+                    continue
+                base_items = _merge_item_maps(bb, base_m, ds_tuple)
+                res = _clustered_diff_test(ours_items, base_items, item_field, level_name=level_name)
+                if res is None:
+                    map_a = ours_row["raw_seed_maps"].get(metric_k, {})
+                    map_b = base_row["raw_seed_maps"].get(metric_k, {})
+                    common_seeds = sorted(set(map_a) & set(map_b))
+                    if not common_seeds:
+                        continue
                     res = paired_bootstrap_ci(
                         [map_a[s] for s in common_seeds],
                         [map_b[s] for s in common_seeds],
                     )
                     res["seeds"] = [int(s) for s in common_seeds]
-                    sig_tests[f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"] = res
+                    res["level"] = "seed_fallback_underpowered"
+                sig_key = f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"
+                sig_tests[sig_key] = res
+                family_keys.append(sig_key)
+                family_pvals[sig_key] = res.get("p_value")
+            holm_map = apply_holm_bonferroni(family_pvals)
+            for k in family_keys:
+                sig_tests[k]["p_holm"] = holm_map[k]
+                if holm_map[k] is not None:
+                    sig_tests[k]["significant_holm"] = bool(holm_map[k] < 0.05)
 
     payload = {
         "rows": rows_out,
@@ -300,56 +487,46 @@ def summarize_directory(
     }
     (dest / "table1.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    zero_prompt_rows = [r for r in rows_out if not r["mem"]]
+    paper_rows = [r for r in rows_out if r["in_paper_table1"]]
+    extra_zp_rows = [r for r in rows_out if (not r["mem"]) and (not r["in_paper_table1"])]
     privileged_rows = [r for r in rows_out if r["mem"]]
 
-    # Markdown Table 1 (Zero-Prompt Methods only; Online-ICL separated for §5 A5/A6)
-    md = [
-        "# Table 1 Summary (Zero-Prompt Methods)",
-        "",
-        "| Backbone | Method | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D-Conf. (↑) | Cost (Tok / ms) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
-    ]
-    for r in zero_prompt_rows:
-        tok_s = f"{r['cost_tok']:.0f}" if r["cost_tok"] is not None else "-"
-        ms_s = f"{r['cost_ms']:.1f}" if r["cost_ms"] is not None else "-"
-        md.append(
-            f"| `{r['backbone']}` | `{r['method']}` | "
-            f"{_fmt_ms(*r['prelude_summ'])} | {_fmt_ms(*r['prelude_email'])} | {_fmt_ms(*r['prelude_acc'])} | "
-            f"{_fmt_ms(*r['hs2_crea'])} | {_fmt_ms(*r['hs2_conc'])} | {_fmt_ms(*r['hs2_2d_conf'])} | "
-            f"{tok_s} / {ms_s} |"
-        )
-    if privileged_rows:
-        md.extend(
-            [
-                "",
-                "## Privileged Self-Teacher Reference (§5 Analysis: A5/A6, Mem = ✓)",
-                "",
-                "| Backbone | Method | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D-Conf. (↑) | Cost (Tok / ms) |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
-            ]
-        )
-        for r in privileged_rows:
-            tok_s = f"{r['cost_tok']:.0f}" if r["cost_tok"] is not None else "-"
-            ms_s = f"{r['cost_ms']:.1f}" if r["cost_ms"] is not None else "-"
-            md.append(
-                f"| `{r['backbone']}` | `{r['method']}` | "
+    def _md_block(title: str, subset: list[dict[str, Any]]) -> list[str]:
+        lines = [
+            title,
+            "",
+            "| Backbone | Method | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D (↑) | HS2 JSR (↑) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for r in subset:
+            m_disp = f"`{r['method']}`†" if r["method"] == "teacher_sft" else f"`{r['method']}`"
+            lines.append(
+                f"| `{r['backbone']}` | {m_disp} | "
                 f"{_fmt_ms(*r['prelude_summ'])} | {_fmt_ms(*r['prelude_email'])} | {_fmt_ms(*r['prelude_acc'])} | "
                 f"{_fmt_ms(*r['hs2_crea'])} | {_fmt_ms(*r['hs2_conc'])} | {_fmt_ms(*r['hs2_2d_conf'])} | "
-                f"{tok_s} / {ms_s} |"
+                f"{_fmt_ms(*r['hs2_2d_jsr'])} |"
             )
+        return lines
+
+    md = _md_block("# Table 1 Summary (Zero-Prompt Main Table: 5 Methods)", paper_rows)
+    if extra_zp_rows:
+        md.append("")
+        md.extend(_md_block("## Appendix / Ablation Zero-Prompt Methods", extra_zp_rows))
+    if privileged_rows:
+        md.append("")
+        md.extend(_md_block("## Privileged Self-Teacher Reference (Table 3 / §5, Mem = ✓)", privileged_rows))
     (dest / "table1.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
-    # LaTeX Table 1 (Strictly Zero-Prompt Methods, no Mem column)
+    # LaTeX Table 1 (Strictly 5 Paper Zero-Prompt Methods x 7 Result Metrics)
     tex = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\begin{tabular}{llcccccc}",
+        r"\begin{tabular}{llccccccc}",
         r"\toprule",
-        r"Backbone & Method & Summ. $\downarrow$ & Email $\downarrow$ & Acc $\uparrow$ & Crea. $\uparrow$ & Conc. $\uparrow$ & 2D-Conf. $\uparrow$ \\",
+        r"Backbone & Method & Summ. $\downarrow$ & Email $\downarrow$ & Acc $\uparrow$ & Crea. $\uparrow$ & Conc. $\uparrow$ & 2D $\uparrow$ & JSR $\uparrow$ \\",
         r"\midrule",
     ]
-    for r in zero_prompt_rows:
+    for r in paper_rows:
         def _lfmt(pair):
             m, s = pair
             if m is None:
@@ -357,11 +534,11 @@ def summarize_directory(
             return f"{m:.1f}$_{{\\pm {s:.1f}}}$" if s is not None else f"{m:.1f}"
 
         bb_tex = r["backbone"].replace("_", "\\_")
-        m_tex = r["method"].replace("_", "\\_")
+        m_tex = r["method"].replace("_", "\\_") + (r"$^\dagger$" if r["method"] == "teacher_sft" else "")
         tex.append(
             f"{bb_tex} & {m_tex} & "
             f"{_lfmt(r['prelude_summ'])} & {_lfmt(r['prelude_email'])} & {_lfmt(r['prelude_acc'])} & "
-            f"{_lfmt(r['hs2_crea'])} & {_lfmt(r['hs2_conc'])} & {_lfmt(r['hs2_2d_conf'])} \\\\"
+            f"{_lfmt(r['hs2_crea'])} & {_lfmt(r['hs2_conc'])} & {_lfmt(r['hs2_2d_conf'])} & {_lfmt(r['hs2_2d_jsr'])} \\\\"
         )
     tex.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
     (dest / "table1.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")

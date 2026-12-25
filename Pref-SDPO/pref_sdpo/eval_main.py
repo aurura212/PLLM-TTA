@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -199,6 +200,20 @@ def run_verify_merge(
     return verify_merge_lora_fp32_equivalence(model, input_ids_list, max_abs_tol=0.002)
 
 
+def resolve_eval_dir(run_dir: Path, eval_tag: str | None = None) -> Path:
+    """Return isolated evaluation artifact directory (run_dir when eval_tag is empty)."""
+    raw = str(eval_tag or "").strip()
+    if not raw:
+        return run_dir
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_")
+    if not clean:
+        return run_dir
+    name = clean if clean.startswith("eval_") else f"eval_{clean}"
+    target = run_dir / name
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def run_bench_latency(
     model,
     tokenizer,
@@ -206,8 +221,8 @@ def run_bench_latency(
     user_prompts: list[str],
     *,
     warmup: int = 20,
-    num_queries: int = 20,
-    max_new_tokens: int = 128,
+    num_queries: int = 200,
+    max_new_tokens: int = 256,
 ) -> dict[str, float]:
     device = next(model.parameters()).device
     pad_id = get_pad_token_id(tokenizer)
@@ -215,7 +230,11 @@ def run_bench_latency(
 
     require_gpu_guard(device,locked=True)
 
-    def _run_one(u: str) -> int:
+    def _sync() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+    def _run_one(u: str, *, measure: bool = False) -> tuple[int, int, float, float]:
         p_str = apply_chat_template_safe(
             tokenizer,
             model_family,
@@ -225,33 +244,53 @@ def run_bench_latency(
         )
         p_ids = as_id_list(tokenizer.encode(p_str, add_special_tokens=False))
         inp = torch.tensor([p_ids], dtype=torch.long, device=device)
+        attn = torch.ones_like(inp)
+        ttft_ms = 0.0
+        if measure:
+            _sync()
+            t_pf0 = time.perf_counter()
+            with torch.no_grad():
+                model(input_ids=inp, attention_mask=attn, use_cache=True)
+            _sync()
+            ttft_ms = (time.perf_counter() - t_pf0) * 1000.0
+        _sync()
+        t_gen0 = time.perf_counter()
         with torch.no_grad():
-            model.generate(
+            out = model.generate(
                 input_ids=inp,
-                attention_mask=torch.ones_like(inp),
+                attention_mask=attn,
                 do_sample=False,
                 num_beams=1,
                 max_new_tokens=max_new_tokens,
                 pad_token_id=pad_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
-        return len(p_ids)
+        _sync()
+        total_ms = (time.perf_counter() - t_gen0) * 1000.0
+        n_new = max(0, int(out.shape[1] - inp.shape[1])) if hasattr(out, "shape") else 0
+        return len(p_ids), n_new, ttft_ms, total_ms
 
     pool = [user_prompts[i % len(user_prompts)] for i in range(max(warmup, num_queries))]
     for u in pool[:warmup]:
-        _run_one(u)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    tok_counts = [_run_one(u) for u in pool[:num_queries]]
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _run_one(u, measure=False)
+    stats = [_run_one(u, measure=True) for u in pool[:num_queries]]
+    n = max(len(stats), 1)
+    total_prompt = sum(s[0] for s in stats)
+    total_new = sum(s[1] for s in stats)
+    total_ttft_ms = sum(s[2] for s in stats)
+    total_gen_ms = sum(s[3] for s in stats)
+    decode_sec = max((total_gen_ms - total_ttft_ms) / 1000.0, 1e-6)
+    total_sec = max(total_gen_ms / 1000.0, 1e-6)
     return {
         "warmup": int(warmup),
         "num_queries": int(num_queries),
-        "mean_prompt_tokens": round(sum(tok_counts) / max(len(tok_counts), 1), 2),
-        "ms_per_query": round(elapsed_ms / max(len(tok_counts), 1), 2),
+        "max_new_tokens": int(max_new_tokens),
+        "mean_prompt_tokens": round(total_prompt / n, 2),
+        "mean_new_tokens": round(total_new / n, 2),
+        "ttft_ms": round(total_ttft_ms / n, 2),
+        "ms_per_query": round(total_gen_ms / n, 2),
+        "decode_tok_per_s": round(total_new / decode_sec, 2),
+        "total_tok_per_s": round(total_new / total_sec, 2),
     }
 
 
@@ -315,7 +354,7 @@ def _generate_and_save(
     if parametric and not premerged:
         merge_lora_fp32(model)
 
-    use_mem = uses_memory_prompt(method)
+    use_mem = uses_memory_prompt(method) or bool(getattr(args, "with_profile", False))
     eval_prompts = [
         teacher_user(q, guideline=rubric) if (use_mem and rubric.strip()) else q
         for q in raw_queries
@@ -326,13 +365,14 @@ def _generate_and_save(
         if args.max_new_tokens is not None
         else int((train_summary.get("config") or {}).get("max_new_tokens") or 256)
     )
+    eval_dir = resolve_eval_dir(run_dir, getattr(args, "eval_tag", None))
     extra = {}
     if home():
         digest = cached_source_digest if cached_source_digest is not None else source_digest()
         c_sha = (ckpt_sha if ckpt_sha is not None else sha(Path(ckpt_path))) if parametric else None
         key = fingerprint([digest, train_summary, eval_prompts, args.eval_batch_size,
                            eff_max_new_tokens, args.dtype, c_sha])
-        extra["journal"] = run_dir / ".generation" / key
+        extra["journal"] = eval_dir / ".generation" / key
     if shared_model is not None:
         extra["release_slot"] = False
     responses, eos_rate, think_leaks, mean_prompt_toks, eos_flags, per_item_ptoks = _generate_batch(
@@ -354,7 +394,7 @@ def _generate_and_save(
             eval_prompts,
             warmup=args.latency_warmup,
             num_queries=args.latency_samples,
-            max_new_tokens=128,
+            max_new_tokens=eff_max_new_tokens,
         )
 
     del model, tokenizer
@@ -385,7 +425,7 @@ def _generate_and_save(
             row["attribute"] = item["attribute"]
         gen_rows.append(row)
 
-    gen_path = run_dir / "eval_generations.jsonl"
+    gen_path = eval_dir / "eval_generations.jsonl"
     lines = [json.dumps(r, ensure_ascii=False) for r in gen_rows]
     gen_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
@@ -396,6 +436,8 @@ def _generate_and_save(
         "user_id": user_id,
         "method": method,
         "seed": seed,
+        "eval_tag": str(getattr(args, "eval_tag", "") or ""),
+        "with_profile": bool(getattr(args, "with_profile", False)),
         "num_eval": len(gen_rows),
         "uses_memory_prompt": use_mem,
         "max_new_tokens": eff_max_new_tokens,
@@ -405,7 +447,7 @@ def _generate_and_save(
         "merge_fp32_check": merge_check,
         "latency": latency_info,
     }
-    (run_dir / "eval_gen_meta.json").write_text(
+    (eval_dir / "eval_gen_meta.json").write_text(
         json.dumps(gen_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return gen_rows, gen_meta
@@ -449,6 +491,19 @@ def _score_prelude_rows(args, run_dir: Path, gen_rows: list[dict[str, Any]]) -> 
     costs = [r[0] for r in results]
     acc_hits = sum(r[1] for r in results)
     n = max(len(gen_rows), 1)
+    item_rows = [
+        {
+            "id": str(row["id"]),
+            "user_id": str(row.get("user_id") or ""),
+            "edit_cost": round(float(c), 4),
+            "pref_acc": 100.0 * float(a),
+        }
+        for row, (c, a) in zip(gen_rows, results)
+    ]
+    (run_dir / "eval_item_scores.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in item_rows) + ("\n" if item_rows else ""),
+        encoding="utf-8",
+    )
     return {
         "edit_cost": round(sum(costs) / n, 2),
         "pref_acc": round(100.0 * acc_hits / n, 2),
@@ -468,6 +523,7 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
         raise ValueError("Cannot specify both --gen_only and --score_only")
 
     run_dir = Path(args.run_dir)
+    eval_dir = resolve_eval_dir(run_dir, getattr(args, "eval_tag", None))
     train_summary = json.loads((run_dir / "train_summary.json").read_text(encoding="utf-8"))
     backbone = args.backbone or train_summary["backbone"]
     dataset = args.dataset or train_summary["dataset"]
@@ -480,8 +536,8 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
     if is_prelude and not args.gen_only and home() and not args.offline_mock_sim:
         raise RuntimeError("External scoring requires a separate CPU job")
     if args.score_only:
-        gen_path = run_dir / "eval_generations.jsonl"
-        meta_path = run_dir / "eval_gen_meta.json"
+        gen_path = eval_dir / "eval_generations.jsonl"
+        meta_path = eval_dir / "eval_gen_meta.json"
         if not gen_path.is_file():
             raise FileNotFoundError(f"--score_only requires {gen_path}")
         if not meta_path.is_file():
@@ -500,7 +556,7 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
             seed=seed,
         )
         if args.gen_only:
-            print(f"[eval_main] Generated {len(gen_rows)} items to {run_dir / 'eval_generations.jsonl'}", flush=True)
+            print(f"[eval_main] Generated {len(gen_rows)} items to {eval_dir / 'eval_generations.jsonl'}", flush=True)
             return gen_meta
 
     metrics: dict[str, Any] = {
@@ -510,7 +566,7 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
     }
 
     if is_prelude:
-        metrics.update(_score_prelude_rows(args, run_dir, gen_rows))
+        metrics.update(_score_prelude_rows(args, eval_dir, gen_rows))
     else:
         require_gpu_guard(args.device, locked=True, backbone=backbone, dataset=dataset)
         attr = dataset[len("hs2_") :] if dataset in HELPSTEER2_DATASETS else str(gen_rows[0]["attribute"])
@@ -526,14 +582,14 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
         ans = {r["id"]: r["response"] for r in gen_rows}
         rows = make_score_rows(qs, ans)
         if home():
-            key = fingerprint([sha(run_dir/"eval_generations.jsonl"), attr, str(args.armorm_path),
+            key = fingerprint([sha(eval_dir/"eval_generations.jsonl"), attr, str(args.armorm_path),
                                args.rm_batch_size,source_digest()])
             from unittest.mock import patch
             original = evaluator.batch_score
             def cached_batch(messages):
                 require_gpu_guard(args.device, locked=True)
                 boundary()
-                part = run_dir / ".score" / key / (fingerprint(messages)+".json")
+                part = eval_dir / ".score" / key / (fingerprint(messages)+".json")
                 if not part.exists():
                     progress(phase="score")
                     scores = original(messages)
@@ -552,6 +608,17 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
         metrics["armorm_if_100"] = round(100.0 * mean_if, 2)
         metrics["armorm_if_raw"] = round(mean_if, 4)
         metrics["external_api_calls"] = 0
+        item_rows = [
+            {
+                "id": str(r.get("question_id", g["id"])),
+                "armorm_if_100": round(100.0 * float(r["armorm_instruction_following"]), 4),
+            }
+            for g, r in zip(gen_rows, srows)
+        ]
+        (eval_dir / "eval_item_scores.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in item_rows) + ("\n" if item_rows else ""),
+            encoding="utf-8",
+        )
         del evaluator
         if shared_judge is None:
             gc.collect()
@@ -565,13 +632,15 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
         "user_id": gen_meta.get("user_id"),
         "method": gen_meta["method"],
         "seed": int(gen_meta["seed"]),
+        "eval_tag": str(gen_meta.get("eval_tag") or ""),
+        "with_profile": bool(gen_meta.get("with_profile", False)),
         "num_eval": len(gen_rows),
         "uses_memory_prompt": bool(gen_meta["uses_memory_prompt"]),
         "metrics": metrics,
         "merge_fp32_check": gen_meta.get("merge_fp32_check"),
         "latency": gen_meta.get("latency"),
     }
-    out_path = Path(args.output_path) if args.output_path else (run_dir / "eval_summary.json")
+    out_path = Path(args.output_path) if args.output_path else (eval_dir / "eval_summary.json")
     out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[eval_main] Saved {out_path}: metrics={metrics}", flush=True)
     return out
@@ -593,10 +662,12 @@ def parse_args(argv=None):
     p.add_argument("--rm_batch_size", type=int, default=64)
     p.add_argument("--max_new_tokens", type=int, default=None)
     p.add_argument("--max_eval_samples", type=int, default=0)
+    p.add_argument("--eval_tag", default=None, help="Isolate eval outputs under run_dir/eval_<tag>/ (e.g. budget_512)")
+    p.add_argument("--with_profile", action="store_true", help="Inject final_rubric at eval time (e.g. Pref-SDPO + Profile)")
     p.add_argument("--verify_merge_fp32", action="store_true")
     p.add_argument("--bench_latency", action="store_true")
     p.add_argument("--latency_warmup", type=int, default=20)
-    p.add_argument("--latency_samples", type=int, default=20)
+    p.add_argument("--latency_samples", type=int, default=200)
     p.add_argument("--offline_mock_sim", action="store_true")
     p.add_argument("--sim_model", default="offline_mock")
     p.add_argument("--judge_model", default="offline_mock")

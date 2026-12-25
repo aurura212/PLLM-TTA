@@ -190,26 +190,26 @@ $$W_{\text{merged}} = \mathrm{cast}_{\text{bf16}}\!\left(W_{\text{base}}^{\text{
 
 ## §6 对比基线体系与双数据集评测架构
 
-依据 [Stage_M2a_dual_dataset_baselines/01_instruction.md](file:///data/zhujiajun/PLLM-TTA/Pref-SDPO/experiment_steps/Stage_M2a_dual_dataset_baselines/01_instruction.md) 与 [baselines.py](file:///data/zhujiajun/PLLM-TTA/Pref-SDPO/pref_sdpo/baselines.py#L39-L49)，代码评测清单（`TABLE1_METHODS`）包含 9 组方法：其中 **Table 1 主表严格对比 8 组零提示方法（`Mem = ✗`）**，而带特权文本档案的冻结自教师 **`online_icl`（`Mem = ✓`）** 以 0 训练成本同步评测，统一置于 **§5 分析实验（师生内化率/双缺口归因与零提示效率 Pareto 权衡）** 中呈现。所有参数方法在 `HelpSteer2`（4 流 × 447 题正式留出集）与 `PRELUDE`（9 用户留出集）上共享统一 LoRA 预算、Anchor KL 与自然 EOS 掩码：
+依据 [Stage_M2a_dual_dataset_baselines/01_instruction.md](../experiment_steps/Stage_M2a_dual_dataset_baselines/01_instruction.md) 与 [baselines.py](../pref_sdpo/baselines.py)，正式主表（Table 1）采用精简聚焦的 **5 组严格零提示方法 × 3 基座（2 个模型家族）= 15 行**结构，避免将内部消融与不同反馈模态混入主表：
 
-| 类别 | 方法标识 | 论文落位 | 推理带档案 | 核心机制与对照意义 |
-|---|---|---|:---:|---|
-| 零训练下界 | `base` | Table 1 | ✗ | 冻结基座零样本生成 |
-| 标量偏好基线 | `online_dpo` | Table 1 | ✗ | 独立在线 A/B 选择 + 长度归一化 DPO（`β=2.0`）+ Anchor KL |
-| 监督模仿基线 | `teacher_sft` | Table 1 | ✗ | 复用 `E` 同轮档案/教师回答，标准 CE SFT + KL 锚定 |
-| 轨迹消融基线 | `teacher_only_jsd` | Table 1 | ✗ | 仅教师轨迹 Top-K JSD + Teacher-only KL + Confidence（隔离学生轨迹 JSD 净贡献） |
-| 通用学生蒸馏 | `gkd_style` | Table 1 | ✗ | 仅学生轨迹 Top-K JSD + 学生 KL（无教师 JSD、无置信门控、无 KL 解耦） |
-| 同领域 SOTA | `grasp_rtv` | Table 1 | ✗ | 开环总结记忆 + 本地冻结裁判 RTV 过滤 + 学生轨迹 Forward-KL + KL 锚定 |
-| 同领域 SOTA | `mirror` | Table 1 | ✗ | 对齐官方 `external/MIRROR/train/train_mirror.py` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + 学生轨迹纯 JSD |
-| **本文方法** | **`pref_sdpo` (`E`)** | **Table 1** | **✗** | **证据增强双层记忆 + 闭环可教性编译 + `50/50` 混合支撑 JSD + `Teacher-only` KL + Anchor KL + 零提示合并** |
-| 特权自教师参照 | `online_icl` | **§5 分析（A5/A6）** | ✓ | 复用 `E` 终态档案 $P_u^*$（0 训练），用于测算 `Internalization Ratio`、双缺口归因与性能–延迟 Pareto 前沿 |
+| 类别 | 方法标识 | 论文落位 | 在线交互模式 | 核心机制与对照意义 |
+|---|---|---|---|---|
+| 零训练下界 | `base` | **Table 1** | 无训练 | 冻结基座零样本生成（衡量绝对适应增益） |
+| 受控监督模仿 | `teacher_sft` (`†`) | **Table 1** | 复用 `E` 教师示范 | 给定相同编译教师，验证直接 CE SFT 是否足够（隔离软分布自蒸馏增益） |
+| 记忆驱动 SOTA | `grasp_rtv` | **Table 1** | **独立在线交互** | 开环总结记忆 + 本地冻结裁判 RTV 过滤 + 学生轨迹 Forward-KL + Anchor KL |
+| 自蒸馏 SOTA | `mirror` | **Table 1** | **独立在线交互** | 适配在线任务的官方 `MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + 自身学生轨迹纯 JSD（`PRELUDE` 用真实编辑作参考解；`HS2` 用本地冻结基座按批评修订生成参考解） |
+| **本文方法** | **`pref_sdpo` (`E`)** | **Table 1** | **独立在线交互** | **证据增强双层记忆 + 闭环可教性编译 + `50/50` 混合支撑 JSD + `Teacher-only` KL + Anchor KL + 零提示合并** |
+| 特权自教师参照 | `online_icl` | **Table 3 (2×2 内化分析)** | 复用 `E` 终态档案 | 0 训练推理带 $P_u^*$，与 `Base` / `Pref-SDPO (E)` / `Pref-SDPO + Profile` / `Oracle-ICL` 构成显式 vs 参数化内化分析 |
+| 内部消融臂 | `teacher_only_jsd` | **Table 2a (`w/o Student JSD`)** | 复用 `E` 轨迹（仅 Qwen2） | 隔离学生轨迹 JSD 净贡献（移出主表，归入消融） |
+| 标量偏好对照 | `online_dpo` | **附录 (Qwen2) + 非平稳转向** | 独立在线 A/B 选择 | 对比传统成对标量偏好优化（不同反馈模态，不占三基座主表） |
 
-> 注：`hyp_reflect` 因无官方开源代码且推理期依赖显式文本记忆，保留在 `ALL_METHODS` 中作可选附录对照，不进入零提示参数主表。
+> 注：`gkd_style`（代码与单测保留）与 `hyp_reflect`（无官方开源代码且推理带记忆）不进入正式主实验矩阵。
 
-**主评测指标与双预算协议**：
-- **`HelpSteer2`（447 题正式留出集）**：`ArmoRM instruction_following × 100` + 已校准 0% 位置偏置的 `DeepSeek` Pointwise 分解（`quality / style / brevity / overall`、`JSR≥4`、`JSR_{4,3}`）+ EOS/截断率 + 延迟/Token 测速；主评测 `max_new_tokens=256`，同时 0 重训增设 `max_new_tokens=512` 长度敏感性对照。
-- **`PRELUDE`（9 用户留出集）**：留出归一化 Levenshtein `Edit Cost`（↓）+ `DeepSeek Pref. Acc`（↑）+ 在线累计编辑成本 + 延迟/Token 测速。
-- **跨基座外推**：主基座 `Qwen2-7B-Instruct` 冻结配置零调参复用到 `Qwen3-8B` 与 `Llama-3.1-8B-Instruct`。
+**主评测指标、数据划分与统计口径（2026-12-25 终审修订锁定）**：
+- **双数据集固定测试集**：`HelpSteer2` 固定 447 题官方留出集；`PRELUDE`（9 用户）采用**跨 seed 固定的每用户留出测试集（`test_seed=0`）**，仅按 `seed ∈ {42, 123, 456}` 随机抽样与打乱在线训练顺序，彻底消除测试集组成方差。
+- **Table 1 七项核心指标**：`PRELUDE` 汇报 `Summ. Edit Cost (↓)`、`Email Edit Cost (↓)`、`Pref. Acc (↑)`；`HelpSteer2` 汇报 `Crea. (↑)`、`Conc. (↑)`、`2D IF (↑)` 及独立裁判复合联合满足率 **`2D JSR (↑)`**（`Quality` 纳入 Table 2a 与 Table 4；延迟/吞吐/盈亏平衡纳入 Table 4）。主预算 `HS2 / PRELUDE-Summ = 256`、`PRELUDE-Email = 384`，评测期 0 重训通过 `--eval_tag budget_512` 独立目录增补 `HS2 512` 敏感性对照。
+- **跨家族隔离诚实边界**：模拟用户（OpenAI）与独立 LLM 裁判（DeepSeek Pointwise，消除 A/B 顺序/位置偏置，$\kappa = 0.9646$）对全部三基座严格跨家族隔离；自动奖励模型 `ArmoRM-Llama3-8B` 在 Qwen2/Qwen3 上跨家族、在 Llama-3.1 上同属 Llama 家族，由 DeepSeek 与双盲人工评测交叉核验。
+- **严格统计检验与测试集防泄漏**：放弃 3-seed 均值 Bootstrap，统一采用**问题级聚类配对 Bootstrap**（`HelpSteer2`, $N=447$）与**用户-文档层级配对 Bootstrap**（`PRELUDE`）+ Holm 校正 + 3-seed `Mean ± Std` 与逐 seed 差值；正式留出测试集严格仅用于冻结确认，严禁参与任何基于性能的筛选或止损决策。
 
 ---
 

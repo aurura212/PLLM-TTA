@@ -20,7 +20,7 @@
 | **P1 正文** | **`A2_1_no_teacher_jsd`** | `w/o Teacher JSD` (`H`) | `teacher_support_weight = 0.0`（纯学生 JSD + 教师 KL） | 验证去掉教师支撑在 447 题与独立裁判上的长度/`brevity`/`JSR` 退化 |
 | **P1 正文** | **`A2_2_mixed_task_kl`** | `w/ Mixed Task KL` (`D50`) | `task_kl_scope = "all"`（$\frac{1}{2}K_T+\frac{1}{2}K_S$） | 严谨验证：**将部分任务正则预算分给学生轨迹未带来稳定额外收益，因而采用更简洁的 `Teacher-only KL`**（不强行夸大为“学生 KL 绝对有害”） |
 | **P1 正文** | **`A2_3_no_task_kl`** | `w/o Task KL` | `beta_kl = 0.0`（保留 Anchor KL） | 验证任务正则 $K_T$ 的必要性 |
-| **P1 正文** | **`A2_6_no_confidence_gate`** | `w/o Confidence` | `use_confidence_weight = False`（$w \equiv 1.0$） | ① 验证动态置信门控收益；② **兼作 Table 2b `C1` 的无混杂固定置信度桥接点（`Full Compiler + Fixed Conf=1.0`）** |
+| **P1 正文** | **`A2_6_no_confidence_gate`** | `w/o Confidence` | `use_confidence_weight = False`（$w \equiv 1.0$） | 验证相同历史监督下的动态置信门控贡献（端到端在线三阶梯中点由 Table 2a 的独立在线 `A1_C0_full_fixed_conf` 承担） |
 | **P1 正文** | **`A2_7_no_anchor_kl`** | `w/o Anchor KL` | `beta_anc = 0.0` | **联动 Stage A2 E1**：同时评测 `HelpSteer2` 447 题 + `GSM8K (200)` + `TruthfulQA-RM` |
 
 - **Part A 附录扩展（P3，预算充裕时补全，全部 0 模拟用户训练 API）**：

@@ -11,10 +11,16 @@ from typing import Any, Sequence
 
 from pref_sdpo.baselines import PAPER_TABLE1_METHODS, TABLE1_METHODS, uses_memory_prompt
 
+_HS2_EXPECTED_ITEMS = 447
 _PRELUDE_EXPECTED_USERS = {
     "prelude_summ": 5,
     "prelude_email": 4,
 }
+_PRELUDE_EXPECTED_DOCS_PER_USER = {
+    "prelude_summ": 40,
+    "prelude_email": 50,
+}
+_EXPECTED_FORMAL_SEEDS = (42, 123, 456)
 
 # Pre-specified Table 1 Holm-Bonferroni comparison family (fixed so appendix/ablation methods never alter Table 1 p_holm).
 HOLM_TABLE1_BASELINES = ("teacher_sft", "grasp_rtv", "mirror")
@@ -137,6 +143,85 @@ def prelude_two_stage_bootstrap_ci(
     }
 
 
+def prelude_macro_task_bootstrap_ci(
+    ds_user_doc_diffs: dict[str, dict[str, list[float]]],
+    *,
+    num_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Two-stage bootstrap executed separately within each PRELUDE task, then averaged with equal task weights (0.5 / 0.5)."""
+    ds_names = sorted(d for d, umap in ds_user_doc_diffs.items() if umap)
+    if not ds_names:
+        return {
+            "mean_diff": None,
+            "ci_95": None,
+            "p_value": None,
+            "n_tasks": 0,
+            "n_users": 0,
+            "n_units": 0,
+            "significant": None,
+            "per_task": {},
+            "per_user": {},
+        }
+    if len(ds_names) == 1:
+        only_ds = ds_names[0]
+        res = prelude_two_stage_bootstrap_ci(ds_user_doc_diffs[only_ds], num_boot=num_boot, seed=seed)
+        res["n_tasks"] = 1
+        res["per_task"] = {only_ds: {k: v for k, v in res.items() if k != "per_user"}}
+        return res
+
+    per_task: dict[str, Any] = {}
+    per_user: dict[str, Any] = {}
+    task_means: list[float] = []
+    total_users = 0
+    total_docs = 0
+    for t_idx, ds in enumerate(ds_names):
+        umap = ds_user_doc_diffs[ds]
+        t_res = prelude_two_stage_bootstrap_ci(umap, num_boot=num_boot, seed=seed + (t_idx + 1) * 101)
+        per_task[ds] = {k: v for k, v in t_res.items() if k != "per_user"}
+        for u, u_ci in t_res["per_user"].items():
+            per_user[f"{ds}:{u}"] = u_ci
+        task_means.append(
+            sum(sum(docs) / len(docs) for docs in umap.values()) / len(umap)
+        )
+        total_users += len(umap)
+        total_docs += sum(len(docs) for docs in umap.values())
+
+    macro_mean = sum(task_means) / len(task_means)
+    rng = random.Random(seed)
+    boots: list[float] = []
+    for _ in range(num_boot):
+        rep_tasks: list[float] = []
+        for ds in ds_names:
+            umap = ds_user_doc_diffs[ds]
+            users = sorted(umap)
+            sampled_users = [rng.choice(users) for _ in range(len(users))]
+            u_vals: list[float] = []
+            for u in sampled_users:
+                docs = umap[u]
+                m = len(docs)
+                u_vals.append(sum(rng.choice(docs) for _ in range(m)) / m)
+            rep_tasks.append(sum(u_vals) / len(u_vals))
+        boots.append(sum(rep_tasks) / len(rep_tasks))
+    boots.sort()
+    lo = boots[int(0.025 * num_boot)]
+    hi = boots[int(0.975 * num_boot)]
+    pos = sum(1 for b in boots if b >= 0.0)
+    neg = sum(1 for b in boots if b <= 0.0)
+    p_val = min(1.0, 2.0 * min(pos, neg) / float(num_boot))
+    return {
+        "mean_diff": round(macro_mean, 4),
+        "ci_95": [round(lo, 4), round(hi, 4)],
+        "p_value": round(p_val, 6),
+        "n_tasks": len(ds_names),
+        "n_users": total_users,
+        "n_units": total_docs,
+        "significant": bool((lo > 0.0) or (hi < 0.0)),
+        "per_task": per_task,
+        "per_user": per_user,
+    }
+
+
 def apply_holm_bonferroni(p_values: dict[str, float | None]) -> dict[str, float | None]:
     """Apply Holm-Bonferroni step-down family-wise error correction."""
     valid = [(k, float(v)) for k, v in p_values.items() if v is not None]
@@ -171,12 +256,13 @@ def _fmt_ms(mean: float | None, std: float | None, decimals: int = 1) -> str:
     return f"{mean:.{decimals}f} ± {std:.{decimals}f}"
 
 
-def _load_item_scores(eval_dir: Path) -> dict[str, dict[str, float]]:
-    """Read per-item scores from eval_item_scores.jsonl if present."""
+def _load_item_scores_with_audit(eval_dir: Path) -> tuple[dict[str, dict[str, float]], list[str]]:
+    """Read per-item scores from eval_item_scores.jsonl and report any duplicate keys."""
     p = eval_dir / "eval_item_scores.jsonl"
     if not p.is_file():
-        return {}
+        return {}, []
     out: dict[str, dict[str, float]] = {}
+    dups: list[str] = []
     with p.open(encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
@@ -190,8 +276,16 @@ def _load_item_scores(eval_dir: Path) -> dict[str, dict[str, float]]:
                 if k in row and row[k] is not None:
                     vals[k] = float(row[k])
             if key and vals:
+                if key in out:
+                    dups.append(key)
                 out[key] = vals
-    return out
+    return out, sorted(set(dups))
+
+
+def _load_item_scores(eval_dir: Path) -> dict[str, dict[str, float]]:
+    """Read per-item scores from eval_item_scores.jsonl if present."""
+    scores, _ = _load_item_scores_with_audit(eval_dir)
+    return scores
 
 
 def aggregate_prelude_users(root: Path) -> list[Path]:
@@ -302,8 +396,15 @@ def _hs2_question_clustered_test(
     *,
     num_boot: int = 2000,
     seed: int = 42,
+    expected_items: int | None = _HS2_EXPECTED_ITEMS,
+    expected_seeds: Sequence[int] | None = _EXPECTED_FORMAL_SEEDS,
+    cell_dups: dict[tuple[str, str, str], dict[int, list[str]]] | None = None,
 ) -> dict[str, Any] | None:
-    """Cluster paired differences strictly by unique question ID across all common (seed, stream) pairs."""
+    """Cluster paired differences strictly by unique question ID across all common (seed, stream) pairs.
+
+    Enforces completeness when expected_items / expected_seeds are specified so partial judge runs
+    never emit formal significance flags.
+    """
     seed_sets = [
         set(cell_items.get((bb, method_a, ds), {})) & set(cell_items.get((bb, method_b, ds), {}))
         for ds in ds_tuple
@@ -311,19 +412,78 @@ def _hs2_question_clustered_test(
     common_seeds = sorted(set.intersection(*seed_sets)) if seed_sets else []
     if not common_seeds:
         return None
+
+    def _incomplete(reason: str, n_units: int = 0) -> dict[str, Any]:
+        return {
+            "mean_diff": None,
+            "ci_95": None,
+            "p_value": None,
+            "n_units": n_units,
+            "significant": None,
+            "seeds": [int(s) for s in common_seeds],
+            "level": "incomplete_item_scores",
+            "reason": reason,
+        }
+
+    # Verify duplicate IDs absent across participating cells
+    if cell_dups is not None:
+        for s in common_seeds:
+            for ds in ds_tuple:
+                for m in (method_a, method_b):
+                    dups = cell_dups.get((bb, m, ds), {}).get(s) or []
+                    if dups:
+                        return _incomplete(f"duplicate_ids:{m}:{ds}:seed_{s}:{len(dups)}")
+
+    # Verify expected seed coverage
+    if expected_seeds is not None:
+        exp_seed_set = {int(x) for x in expected_seeds}
+        if not exp_seed_set.issubset(set(common_seeds)):
+            return _incomplete(
+                f"missing_seeds:have={common_seeds},expected={sorted(exp_seed_set)}"
+            )
+        target_seeds = sorted(exp_seed_set)
+    else:
+        target_seeds = common_seeds
+
     per_question_diffs: dict[str, list[float]] = {}
-    for s in common_seeds:
+    for s in target_seeds:
         for ds in ds_tuple:
             ma = cell_items[(bb, method_a, ds)][s]
             mb = cell_items[(bb, method_b, ds)][s]
-            for qid in sorted(set(ma) & set(mb)):
-                if field in ma[qid] and field in mb[qid]:
-                    per_question_diffs.setdefault(qid, []).append(ma[qid][field] - mb[qid][field])
+            ids_a = {qid for qid, rec in ma.items() if field in rec}
+            ids_b = {qid for qid, rec in mb.items() if field in rec}
+            if not ids_a or not ids_b:
+                return None
+            if ids_a != ids_b:
+                return _incomplete(
+                    f"id_mismatch:{ds}:seed_{s}:only_a={len(ids_a - ids_b)},only_b={len(ids_b - ids_a)}",
+                    n_units=len(ids_a & ids_b),
+                )
+            if expected_items is not None and len(ids_a) != expected_items:
+                return _incomplete(
+                    f"item_count:{ds}:seed_{s}:have={len(ids_a)},expected={expected_items}",
+                    n_units=len(ids_a),
+                )
+            for qid in sorted(ids_a):
+                per_question_diffs.setdefault(qid, []).append(ma[qid][field] - mb[qid][field])
+
     if len(per_question_diffs) < 2:
-        return None
+        return _incomplete(f"too_few_items:have={len(per_question_diffs)}", n_units=len(per_question_diffs))
+    expected_obs = len(target_seeds) * len(ds_tuple)
+    if expected_items is not None and len(per_question_diffs) != expected_items:
+        return _incomplete(
+            f"unique_question_count:have={len(per_question_diffs)},expected={expected_items}",
+            n_units=len(per_question_diffs),
+        )
+    bad_q = [qid for qid, vs in per_question_diffs.items() if len(vs) != expected_obs]
+    if bad_q:
+        return _incomplete(
+            f"unbalanced_question_streams:bad={len(bad_q)},expected_obs={expected_obs}",
+            n_units=len(per_question_diffs),
+        )
     avg_diffs = [sum(vs) / len(vs) for _, vs in sorted(per_question_diffs.items())]
     res = clustered_paired_bootstrap_ci(avg_diffs, num_boot=num_boot, seed=seed)
-    res["seeds"] = [int(s) for s in common_seeds]
+    res["seeds"] = [int(s) for s in target_seeds]
     res["level"] = "question_clustered"
     return res
 
@@ -338,8 +498,12 @@ def _prelude_stratified_test(
     *,
     num_boot: int = 2000,
     seed: int = 42,
+    expected_users: dict[str, int] | None = _PRELUDE_EXPECTED_USERS,
+    expected_docs_per_user: dict[str, int] | None = _PRELUDE_EXPECTED_DOCS_PER_USER,
+    expected_seeds: Sequence[int] | None = _EXPECTED_FORMAL_SEEDS,
+    cell_dups: dict[tuple[str, str, str], dict[int, list[str]]] | None = None,
 ) -> dict[str, Any] | None:
-    """Two-stage bootstrap (user -> document) with per-document diffs averaged across common seeds."""
+    """Two-stage bootstrap (user -> document) per task, equal-weighted across tasks for combined metrics."""
     seed_sets = [
         set(cell_items.get((bb, method_a, ds), {})) & set(cell_items.get((bb, method_b, ds), {}))
         for ds in ds_tuple
@@ -347,30 +511,102 @@ def _prelude_stratified_test(
     common_seeds = sorted(set.intersection(*seed_sets)) if seed_sets else []
     if not common_seeds:
         return None
-    # Group by (dataset:user_id, doc_id) so Summ and Email users stay distinct
-    by_user_doc: dict[str, dict[str, list[float]]] = {}
-    for s in common_seeds:
+
+    def _incomplete(reason: str, n_units: int = 0) -> dict[str, Any]:
+        return {
+            "mean_diff": None,
+            "ci_95": None,
+            "p_value": None,
+            "n_units": n_units,
+            "significant": None,
+            "seeds": [int(s) for s in common_seeds],
+            "level": "incomplete_item_scores",
+            "reason": reason,
+        }
+
+    if cell_dups is not None:
+        for s in common_seeds:
+            for ds in ds_tuple:
+                for m in (method_a, method_b):
+                    dups = cell_dups.get((bb, m, ds), {}).get(s) or []
+                    if dups:
+                        return _incomplete(f"duplicate_ids:{m}:{ds}:seed_{s}:{len(dups)}")
+
+    if expected_seeds is not None:
+        exp_seed_set = {int(x) for x in expected_seeds}
+        if not exp_seed_set.issubset(set(common_seeds)):
+            return _incomplete(
+                f"missing_seeds:have={common_seeds},expected={sorted(exp_seed_set)}"
+            )
+        target_seeds = sorted(exp_seed_set)
+    else:
+        target_seeds = common_seeds
+
+    # Organize strictly as ds -> user_id -> doc_id -> list[diff across seeds]
+    by_ds_user_doc: dict[str, dict[str, dict[str, list[float]]]] = {}
+    for s in target_seeds:
         for ds in ds_tuple:
             ma = cell_items[(bb, method_a, ds)][s]
             mb = cell_items[(bb, method_b, ds)][s]
-            for key in sorted(set(ma) & set(mb)):
-                if field in ma[key] and field in mb[key]:
-                    if "::" in key:
-                        u_name, doc_id = key.split("::", 1)
-                    else:
-                        u_name, doc_id = "default", key
-                    u_key = f"{ds}:{u_name}" if len(ds_tuple) > 1 else u_name
-                    by_user_doc.setdefault(u_key, {}).setdefault(doc_id, []).append(ma[key][field] - mb[key][field])
-    user_doc_diffs = {
-        u: [sum(vs) / len(vs) for _, vs in sorted(docs.items())]
-        for u, docs in sorted(by_user_doc.items())
-        if docs
-    }
-    if not user_doc_diffs or sum(len(v) for v in user_doc_diffs.values()) < 2:
-        return None
-    res = prelude_two_stage_bootstrap_ci(user_doc_diffs, num_boot=num_boot, seed=seed)
-    res["seeds"] = [int(s) for s in common_seeds]
-    res["level"] = "user_doc_two_stage"
+            keys_a = {k for k, rec in ma.items() if field in rec}
+            keys_b = {k for k, rec in mb.items() if field in rec}
+            if not keys_a or not keys_b:
+                return None
+            if keys_a != keys_b:
+                return _incomplete(
+                    f"id_mismatch:{ds}:seed_{s}:only_a={len(keys_a - keys_b)},only_b={len(keys_b - keys_a)}",
+                    n_units=len(keys_a & keys_b),
+                )
+            ds_users_seen: dict[str, set[str]] = {}
+            for key in sorted(keys_a):
+                if "::" in key:
+                    u_name, doc_id = key.split("::", 1)
+                else:
+                    u_name, doc_id = "default", key
+                ds_users_seen.setdefault(u_name, set()).add(doc_id)
+                by_ds_user_doc.setdefault(ds, {}).setdefault(u_name, {}).setdefault(doc_id, []).append(
+                    ma[key][field] - mb[key][field]
+                )
+            if expected_users is not None and ds in expected_users and len(ds_users_seen) != expected_users[ds]:
+                return _incomplete(
+                    f"user_count:{ds}:seed_{s}:have={len(ds_users_seen)},expected={expected_users[ds]}",
+                    n_units=len(keys_a),
+                )
+            if expected_docs_per_user is not None and ds in expected_docs_per_user:
+                exp_d = expected_docs_per_user[ds]
+                for u_name, doc_set in ds_users_seen.items():
+                    if len(doc_set) != exp_d:
+                        return _incomplete(
+                            f"doc_count:{ds}:{u_name}:seed_{s}:have={len(doc_set)},expected={exp_d}",
+                            n_units=len(doc_set),
+                        )
+
+    ds_user_doc_diffs: dict[str, dict[str, list[float]]] = {}
+    total_docs = 0
+    for ds in ds_tuple:
+        umap = by_ds_user_doc.get(ds, {})
+        if not umap:
+            return None
+        for u_name, docs in sorted(umap.items()):
+            bad_d = [d for d, vs in docs.items() if len(vs) != len(target_seeds)]
+            if bad_d:
+                return _incomplete(
+                    f"unbalanced_docs:{ds}:{u_name}:bad={len(bad_d)},expected_seeds={len(target_seeds)}",
+                    n_units=len(docs),
+                )
+            ds_user_doc_diffs.setdefault(ds, {})[u_name] = [sum(vs) / len(vs) for _, vs in sorted(docs.items())]
+            total_docs += len(docs)
+
+    if total_docs < 2:
+        return _incomplete(f"too_few_docs:have={total_docs}", n_units=total_docs)
+
+    if len(ds_tuple) == 1:
+        res = prelude_two_stage_bootstrap_ci(ds_user_doc_diffs[ds_tuple[0]], num_boot=num_boot, seed=seed)
+        res["level"] = "user_doc_two_stage"
+    else:
+        res = prelude_macro_task_bootstrap_ci(ds_user_doc_diffs, num_boot=num_boot, seed=seed)
+        res["level"] = "task_macro_user_doc_two_stage"
+    res["seeds"] = [int(s) for s in target_seeds]
     return res
 
 
@@ -379,16 +615,23 @@ def summarize_directory(
     out_dir: str | Path | None = None,
     *,
     strict_complete: bool = True,
+    expected_hs2_items: int | None = _HS2_EXPECTED_ITEMS,
+    expected_prelude_users: dict[str, int] | None = None,
+    expected_prelude_docs: dict[str, int] | None = None,
+    expected_seeds: Sequence[int] | None = _EXPECTED_FORMAL_SEEDS,
 ) -> dict[str, Any]:
     root = Path(root_dir)
     dest = Path(out_dir) if out_dir else root
     dest.mkdir(parents=True, exist_ok=True)
+    eff_prelude_users = _PRELUDE_EXPECTED_USERS if expected_prelude_users is None else expected_prelude_users
+    eff_prelude_docs = _PRELUDE_EXPECTED_DOCS_PER_USER if expected_prelude_docs is None else expected_prelude_docs
 
     aggregate_prelude_users(root)
 
     # Collect seed-level eval_summary.json (excluding per-user files under users/ and tagged subdirs eval_*)
     cells: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = {}
     cell_items: dict[tuple[str, str, str], dict[int, dict[str, dict[str, float]]]] = {}
+    cell_dups: dict[tuple[str, str, str], dict[int, list[str]]] = {}
     skipped_incomplete: list[dict[str, Any]] = []
     for ev_path in sorted(root.rglob("eval_summary.json")):
         rel_dirs = ev_path.parent.relative_to(root).parts
@@ -412,9 +655,11 @@ def summarize_directory(
         key = (str(data["backbone"]), str(data["method"]), str(data["dataset"]))
         s_int = int(data["seed"])
         cells.setdefault(key, {})[s_int] = data
-        items_map = _load_item_scores(ev_path.parent)
+        items_map, dup_keys = _load_item_scores_with_audit(ev_path.parent)
         if items_map:
             cell_items.setdefault(key, {})[s_int] = items_map
+        if dup_keys:
+            cell_dups.setdefault(key, {})[s_int] = dup_keys
 
     backbones = sorted({k[0] for k in cells}) or ["qwen2_7b"]
     rows_out: list[dict[str, Any]] = []
@@ -561,9 +806,30 @@ def summarize_directory(
                 if base_row is None:
                     continue
                 if kind == "hs2":
-                    res = _hs2_question_clustered_test(cell_items, bb, "pref_sdpo", base_m, ds_tuple, item_field)
+                    res = _hs2_question_clustered_test(
+                        cell_items,
+                        bb,
+                        "pref_sdpo",
+                        base_m,
+                        ds_tuple,
+                        item_field,
+                        expected_items=expected_hs2_items,
+                        expected_seeds=expected_seeds,
+                        cell_dups=cell_dups,
+                    )
                 else:
-                    res = _prelude_stratified_test(cell_items, bb, "pref_sdpo", base_m, ds_tuple, item_field)
+                    res = _prelude_stratified_test(
+                        cell_items,
+                        bb,
+                        "pref_sdpo",
+                        base_m,
+                        ds_tuple,
+                        item_field,
+                        expected_users=eff_prelude_users,
+                        expected_docs_per_user=eff_prelude_docs,
+                        expected_seeds=expected_seeds,
+                        cell_dups=cell_dups,
+                    )
 
                 if res is None:
                     map_a = ours_row["raw_seed_maps"].get(metric_k, {})
@@ -581,6 +847,12 @@ def summarize_directory(
                         "seeds": [int(s) for s in common_seeds],
                         "level": "insufficient_item_scores",
                     }
+                elif res.get("level") == "incomplete_item_scores":
+                    map_a = ours_row["raw_seed_maps"].get(metric_k, {})
+                    map_b = base_row["raw_seed_maps"].get(metric_k, {})
+                    common_seeds = sorted(set(map_a) & set(map_b))
+                    if common_seeds:
+                        res["mean_diff"] = round(sum(map_a[s] - map_b[s] for s in common_seeds) / len(common_seeds), 4)
 
                 sig_key = f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"
                 in_t1_family = base_m in HOLM_TABLE1_BASELINES

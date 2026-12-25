@@ -405,7 +405,7 @@ def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
         )
 
     out = tmp_path / "out"
-    payload = summarize_directory(tmp_path, out)
+    payload = summarize_directory(tmp_path, out, expected_hs2_items=20)
 
     # 1) HS2 2D IF clusters strictly by unique question ID (20, NOT 40!)
     sig = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_conf"]
@@ -436,7 +436,7 @@ def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
                 tmp_path / ds / "teacher_sft" / f"seed_{s}",
                 [{"id": f"q{i}", "style": 4 if i < 6 else 3, "brevity": 4 if i < 6 else 3, "quality": 3, "overall": 3} for i in range(20)],
             )
-    payload2 = summarize_directory(tmp_path, out)
+    payload2 = summarize_directory(tmp_path, out, expected_hs2_items=20)
     sig_jsr = payload2["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_jsr"]
     assert sig_jsr["level"] == "question_clustered"
     assert sig_jsr["n_units"] == 20
@@ -527,3 +527,117 @@ def test_anchor_rng_does_not_shift_replay_rng(monkeypatch, tmp_path):
     assert ok_off is True and stats_off["loss_anchor"] == 0.0
     assert replay_rng_on.getstate() == replay_rng_off.getstate()
     assert anchor_rng_on.getstate() != anchor_rng_off.getstate()
+
+
+def test_merge_pointwise_scores_matches_m1g_and_validates_ids(tmp_path):
+    """JSR>=4 must require quality>=4 & style>=4 & brevity>=4; JSR(4,3) requires style>=4 & brevity>=3."""
+    import json
+    import pytest
+    from pref_sdpo.eval_main import merge_pointwise_scores
+
+    eval_dir = tmp_path / "run"
+    eval_dir.mkdir()
+    (eval_dir / "eval_item_scores.jsonl").write_text(
+        "\n".join(json.dumps({"id": f"q{i}", "armorm_if_100": 70.0}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    (eval_dir / "eval_summary.json").write_text(
+        json.dumps({"metrics": {"armorm_if_100": 70.0}}),
+        encoding="utf-8",
+    )
+
+    rows = [
+        {"id": "q0", "quality": 4, "style": 4, "brevity": 4, "overall": 4},  # jsr4=100, jsr43=100
+        {"id": "q1", "quality": 2, "style": 4, "brevity": 4, "overall": 3},  # jsr4=0 (!), jsr43=100
+        {"id": "q2", "quality": 4, "style": 3, "brevity": 4, "overall": 3},  # jsr4=0, jsr43=0 (!)
+        {"id": "q3", "quality": 4, "style": 4, "brevity": 3, "overall": 4},  # jsr4=0, jsr43=100
+    ]
+    summ = merge_pointwise_scores(eval_dir, rows)
+    assert summ["metrics"]["jsr_ge4"] == pytest.approx(25.0)
+    assert summ["metrics"]["jsr_4_3"] == pytest.approx(75.0)
+
+    # Duplicate ID rejected
+    with pytest.raises(ValueError, match="Duplicate Pointwise IDs"):
+        merge_pointwise_scores(eval_dir, [rows[0], rows[0], rows[1], rows[2]])
+
+    # Missing/extra ID rejected
+    with pytest.raises(ValueError, match="Pointwise ID mismatch"):
+        merge_pointwise_scores(eval_dir, rows[:3])
+    with pytest.raises(ValueError, match="Pointwise ID mismatch"):
+        merge_pointwise_scores(eval_dir, rows + [{"id": "q_extra", "quality": 4, "style": 4, "brevity": 4}])
+
+    # Inconsistent precomputed jsr_ge4 / jsr_4_3 rejected
+    bad_jsr4 = [dict(r) for r in rows]
+    bad_jsr4[1]["jsr_ge4"] = 100.0
+    with pytest.raises(ValueError, match="Inconsistent precomputed jsr_ge4"):
+        merge_pointwise_scores(eval_dir, bad_jsr4)
+    bad_jsr43 = [dict(r) for r in rows]
+    bad_jsr43[2]["jsr_4_3"] = 100.0
+    with pytest.raises(ValueError, match="Inconsistent precomputed jsr_4_3"):
+        merge_pointwise_scores(eval_dir, bad_jsr43)
+
+
+def test_summarize_table1_rejects_partial_item_scores_for_significance(tmp_path):
+    """If only 2/447 questions have per-item JSR (e.g., interrupted judge), formal significance must be suppressed."""
+    import json
+    from pref_sdpo.summarize_table1 import summarize_directory
+
+    for s in (42, 123, 456):
+        for m, jsr_val in (("pref_sdpo", 100.0), ("teacher_sft", 0.0)):
+            for ds in ("hs2_formal_concise", "hs2_creative_concise"):
+                d = tmp_path / ds / m / f"seed_{s}"
+                d.mkdir(parents=True, exist_ok=True)
+                items = []
+                for i in range(447):
+                    rec = {"id": f"q{i}", "armorm_if_100": 80.0 if m == "pref_sdpo" else 60.0}
+                    if i < 2:
+                        rec["jsr_ge4"] = jsr_val
+                    items.append(rec)
+                (d / "eval_item_scores.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in items) + "\n", encoding="utf-8"
+                )
+                (d / "eval_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "backbone": "qwen2_7b",
+                            "dataset": ds,
+                            "method": m,
+                            "seed": s,
+                            "metrics": {"armorm_if_100": 80.0 if m == "pref_sdpo" else 60.0, "jsr_ge4": jsr_val},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+    payload = summarize_directory(tmp_path, tmp_path / "out")
+    # Complete ArmoRM IF -> valid significance over 447 unique questions
+    sig_if = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_conf"]
+    assert sig_if["level"] == "question_clustered"
+    assert sig_if["n_units"] == 447
+    assert sig_if["significant_holm"] is True
+
+    # Partial JSR (only 2/447) -> MUST NOT report significance!
+    sig_jsr = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_jsr"]
+    assert sig_jsr["level"] == "incomplete_item_scores"
+    assert sig_jsr["significant"] is None
+    assert sig_jsr["p_value"] is None
+    assert sig_jsr["ci_95"] is None
+    assert sig_jsr["significant_holm"] is None
+
+
+def test_prelude_macro_task_bootstrap_uses_equal_task_weights():
+    """Combined PRELUDE Acc bootstrap must weight Summ (5 users) and Email (4 users) equally (0.5/0.5), NOT 5/9 vs 4/9."""
+    import pytest
+    from pref_sdpo.summarize_table1 import prelude_macro_task_bootstrap_ci
+
+    ds_diffs = {
+        "prelude_summ": {f"s{u}": [100.0] * 40 for u in range(5)},
+        "prelude_email": {f"e{u}": [0.0] * 50 for u in range(4)},
+    }
+    res = prelude_macro_task_bootstrap_ci(ds_diffs, num_boot=500, seed=42)
+    assert res["n_tasks"] == 2 and res["n_users"] == 9 and res["n_units"] == 400
+    assert res["mean_diff"] == pytest.approx(50.0, abs=1e-6)
+    assert res["ci_95"] == [pytest.approx(50.0, abs=1e-6), pytest.approx(50.0, abs=1e-6)]
+    assert set(res["per_task"]) == {"prelude_summ", "prelude_email"}
+    assert res["per_task"]["prelude_summ"]["mean_diff"] == pytest.approx(100.0, abs=1e-6)
+    assert res["per_task"]["prelude_email"]["mean_diff"] == pytest.approx(0.0, abs=1e-6)

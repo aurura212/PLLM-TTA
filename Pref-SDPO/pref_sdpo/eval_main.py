@@ -657,19 +657,57 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
 def merge_pointwise_scores(
     eval_dir: str | Path,
     pointwise_rows: list[dict[str, Any]],
+    *,
+    strict_ids: bool = True,
 ) -> dict[str, Any]:
-    """Merge per-item DeepSeek Pointwise judge rows (style/brevity/quality/overall) into eval_item_scores.jsonl & eval_summary.json."""
+    """Merge per-item DeepSeek Pointwise judge rows (style/brevity/quality/overall) into eval_item_scores.jsonl & eval_summary.json.
+
+    Uses the exact M1f/M1g historical definitions:
+    - JSR>=4  := 1[quality >= 4 and style >= 4 and brevity >= 4] * 100
+    - JSR(4,3) := 1[style >= 4 and brevity >= 3] * 100
+    """
     target = Path(eval_dir)
     item_path = target / "eval_item_scores.jsonl"
     summary_path = target / "eval_summary.json"
 
+    existing_file = item_path.is_file()
     by_id: dict[str, dict[str, Any]] = {}
-    if item_path.is_file():
+    if existing_file:
         with item_path.open(encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
                     row = json.loads(line)
-                    by_id[str(row["id"])] = row
+                    rk = str(row["id"])
+                    if rk in by_id:
+                        raise ValueError(f"Duplicate id {rk!r} in {item_path}")
+                    by_id[rk] = row
+
+    seen_ids: set[str] = set()
+    dup_ids: list[str] = []
+    parsed_rows: list[tuple[str, dict[str, Any]]] = []
+
+    for p_row in pointwise_rows:
+        qid = str(p_row.get("id") or p_row.get("question_id") or "")
+        if not qid:
+            raise ValueError("Pointwise row missing 'id'/'question_id'")
+        if qid in seen_ids:
+            dup_ids.append(qid)
+            continue
+        seen_ids.add(qid)
+        parsed_rows.append((qid, p_row))
+
+    if dup_ids:
+        raise ValueError(f"Duplicate Pointwise IDs detected (n={len(dup_ids)}): {sorted(set(dup_ids))[:5]}")
+
+    if strict_ids and existing_file:
+        existing_ids = set(by_id)
+        missing_ids = sorted(existing_ids - seen_ids)
+        extra_ids = sorted(seen_ids - existing_ids)
+        if missing_ids or extra_ids:
+            raise ValueError(
+                f"Pointwise ID mismatch against {item_path}: "
+                f"missing={len(missing_ids)} ({missing_ids[:3]}), extra={len(extra_ids)} ({extra_ids[:3]})"
+            )
 
     jsr4_vals: list[float] = []
     jsr43_vals: list[float] = []
@@ -678,23 +716,36 @@ def merge_pointwise_scores(
     brev_vals: list[float] = []
     overall_vals: list[float] = []
 
-    for p_row in pointwise_rows:
-        qid = str(p_row.get("id") or p_row.get("question_id") or "")
-        if not qid:
-            continue
+    for qid, p_row in parsed_rows:
         style = p_row.get("style")
         brev = p_row.get("brevity")
         qual = p_row.get("quality")
         overall = p_row.get("overall")
+
+        calc_jsr4: float | None = None
+        if qual is not None and style is not None and brev is not None:
+            calc_jsr4 = 100.0 if (float(qual) >= 4.0 and float(style) >= 4.0 and float(brev) >= 4.0) else 0.0
+        calc_jsr43: float | None = None
+        if style is not None and brev is not None:
+            calc_jsr43 = 100.0 if (float(style) >= 4.0 and float(brev) >= 3.0) else 0.0
+
         jsr4 = p_row.get("jsr_ge4")
-        if jsr4 is None and style is not None and brev is not None:
-            jsr4 = 100.0 if (float(style) >= 4.0 and float(brev) >= 4.0) else 0.0
+        if jsr4 is not None and calc_jsr4 is not None and abs(float(jsr4) - calc_jsr4) > 1e-6:
+            raise ValueError(
+                f"Inconsistent precomputed jsr_ge4={jsr4} for id={qid!r}; "
+                f"expected {calc_jsr4} from (quality={qual}, style={style}, brevity={brev})"
+            )
+        if jsr4 is None:
+            jsr4 = calc_jsr4
+
         jsr43 = p_row.get("jsr_4_3")
-        if jsr43 is None and style is not None and brev is not None:
-            jsr43 = 100.0 if (
-                (float(style) >= 4.0 and float(brev) >= 3.0)
-                or (float(style) >= 3.0 and float(brev) >= 4.0)
-            ) else 0.0
+        if jsr43 is not None and calc_jsr43 is not None and abs(float(jsr43) - calc_jsr43) > 1e-6:
+            raise ValueError(
+                f"Inconsistent precomputed jsr_4_3={jsr43} for id={qid!r}; "
+                f"expected {calc_jsr43} from (style={style}, brevity={brev})"
+            )
+        if jsr43 is None:
+            jsr43 = calc_jsr43
 
         rec = by_id.setdefault(qid, {"id": qid})
         if jsr4 is not None:

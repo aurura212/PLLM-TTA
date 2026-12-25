@@ -239,9 +239,12 @@ class _SlotContext:
     round_item: dict[str, Any] = field(default_factory=dict)
     round_stu_input: str = ""
     round_student_rollouts: list[str] = field(default_factory=list)
+    round_student_eos_hits: list[bool] = field(default_factory=list)
     round_primary_resp: str = ""
     round_win_text: str = ""
     round_lose_text: str = ""
+    round_win_eos_hit: bool | None = None
+    round_lose_eos_hit: bool | None = None
     round_label: int | None = None
     round_feedback: str = ""
     round_edit_cost: float = 0.0
@@ -251,6 +254,7 @@ class _SlotContext:
     round_extracted_pairs: list[tuple[str, str]] | None = None
     round_obs_event: dict[str, Any] | None = None
     round_teacher_rollouts: list[str] = field(default_factory=list)
+    round_teacher_eos_hits: list[bool] = field(default_factory=list)
     round_rtv_passed: bool | None = None
     # Dynamic student trajectory state (M1d: online_cached / online_fresh)
     dynamic_mode: str = ""
@@ -937,9 +941,12 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
         ctx.round_stu_input = query
 
     ctx.round_student_rollouts = []
+    ctx.round_student_eos_hits = []
     ctx.round_primary_resp = ""
     ctx.round_win_text = ""
     ctx.round_lose_text = ""
+    ctx.round_win_eos_hit = None
+    ctx.round_lose_eos_hit = None
     ctx.round_label = None
     ctx.round_feedback = ""
     ctx.round_edit_cost = 0.0
@@ -949,6 +956,7 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
     ctx.round_extracted_pairs = None
     ctx.round_obs_event = None
     ctx.round_teacher_rollouts = []
+    ctx.round_teacher_eos_hits = []
     ctx.round_rtv_passed = None
 
     fixed = getattr(ctx.spec, "fixed_arm", "")
@@ -961,6 +969,8 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
             if src_row["query"] != query or src_row["teacher_rubric_hash"] != _rubric_hash(ctx.current_rubric):
                 raise ValueError("SFT source mismatch")
             ctx.round_teacher_rollouts = list(src_row["teacher_rollouts"])
+            ctx.round_teacher_eos_hits = list(src_row.get("teacher_eos_hits") or [])
+            ctx.round_pos_text = str(src_row.get("pos_text") or "")
             ctx.confidence_weight = float(src_row["confidence_weight"])
             if dynamic_mode:
                 if not ctx.round_teacher_rollouts or not ctx.round_teacher_rollouts[0].strip():
@@ -978,7 +988,10 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
                     "round": ctx.round_idx,
                     "query": ctx.round_query,
                     "student_rollouts": [],
+                    "student_eos_hits": [],
                     "teacher_rollouts": ctx.round_teacher_rollouts,
+                    "teacher_eos_hits": ctx.round_teacher_eos_hits,
+                    "max_new_tokens": int(ctx.spec.max_new_tokens),
                     "win_text": "",
                     "lose_text": "",
                     "pos_text": "",
@@ -993,9 +1006,14 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
                 }
                 ctx.phase = "need_dynamic_step"
             else:
-                if getattr(ctx.spec, "schedule_id", "") or fixed in ("Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL"):
+                if (
+                    getattr(ctx.spec, "schedule_id", "")
+                    or fixed in ("Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL")
+                    or ctx.spec.method in ("gkd_style", "mirror")
+                ):
                     ctx.round_student_rollouts = list(src_row["student_rollouts"])
-                    if len(ctx.round_student_rollouts) != 1 or not ctx.round_student_rollouts[0].strip():
+                    ctx.round_student_eos_hits = list(src_row.get("student_eos_hits") or [])
+                    if len(ctx.round_student_rollouts) < 1 or not ctx.round_student_rollouts[0].strip():
                         raise ValueError("Missing fixed student trajectory")
                 ctx.phase = "need_update"
         else:
@@ -1130,8 +1148,10 @@ def _run_api_request(ctx: _SlotContext) -> dict[str, Any]:
         attr = item["user_pref"] if ctx.is_prelude else item["attribute"]
         r0 = ctx.round_student_rollouts[0] if len(ctx.round_student_rollouts) > 0 else ""
         r1 = ctx.round_student_rollouts[1] if len(ctx.round_student_rollouts) > 1 else r0
+        h0 = ctx.round_student_eos_hits[0] if len(ctx.round_student_eos_hits) > 0 else None
+        h1 = ctx.round_student_eos_hits[1] if len(ctx.round_student_eos_hits) > 1 else h0
         label = ctx.sim_client.simulate_ab_choice(ctx.round_query, r0, r1, attr)
-        return {"kind": "ab", "label": label, "r0": r0, "r1": r1}
+        return {"kind": "ab", "label": label, "r0": r0, "r1": r1, "h0": h0, "h1": h1}
     if ctx.is_prelude:
         ed = ctx.sim_client.simulate_prelude_edit(
             item["task_kind"], item["article"], ctx.round_primary_resp, item["user_pref"]
@@ -1148,7 +1168,9 @@ def _apply_api_result(ctx: _SlotContext, res: dict[str, Any]) -> None:
     if kind == "ab":
         ctx.round_label = int(res["label"])
         r0, r1 = res["r0"], res["r1"]
+        h0, h1 = res.get("h0"), res.get("h1")
         ctx.round_win_text, ctx.round_lose_text = (r0, r1) if ctx.round_label == 0 else (r1, r0)
+        ctx.round_win_eos_hit, ctx.round_lose_eos_hit = (h0, h1) if ctx.round_label == 0 else (h1, h0)
         ctx.phase = "need_update"
         return
     if kind == "prelude_edit":
@@ -1523,13 +1545,15 @@ def run_resident_queue(
                         adapters = [c.param_dict for c in greedy_slots]
                         max_tok = max(c.spec.max_new_tokens for c in greedy_slots)
                         with batch_lora_adapters(model, adapters):
-                            texts, leaks = _batch_generate_prompts(
+                            texts, leaks, metas = _batch_generate_prompts(
                                 model, tokenizer, model_family, prompts,
                                 max_new_tokens=max_tok, device=device, do_sample=False,
+                                return_meta=True,
                             )
-                        for c, txt, lk in zip(greedy_slots, texts, leaks):
+                        for c, txt, lk, mt in zip(greedy_slots, texts, leaks, metas):
                             c.think_leaks += lk
                             c.round_student_rollouts = [txt]
+                            c.round_student_eos_hits = [bool(mt["eos_hit"])]
                             c.round_primary_resp = txt
                             if not txt.strip():
                                 c.empty_count += 1
@@ -1545,16 +1569,19 @@ def run_resident_queue(
                             adapters_dpo.extend((c.param_dict, c.param_dict))
                         max_tok = max(c.spec.max_new_tokens for c in dpo_slots)
                         with batch_lora_adapters(model, adapters_dpo):
-                            texts, leaks = _batch_generate_prompts(
+                            texts, leaks, metas = _batch_generate_prompts(
                                 model, tokenizer, model_family, prompts_dpo,
                                 max_new_tokens=max_tok, device=device, do_sample=True,
-                                temperature=0.7, top_p=0.9,
+                                temperature=0.7, top_p=0.9, return_meta=True,
                             )
                         for idx_c, c in enumerate(dpo_slots):
                             r0 = texts[2 * idx_c]
                             r1 = texts[2 * idx_c + 1]
+                            h0 = bool(metas[2 * idx_c]["eos_hit"])
+                            h1 = bool(metas[2 * idx_c + 1]["eos_hit"])
                             c.think_leaks += leaks[2 * idx_c] + leaks[2 * idx_c + 1]
                             c.round_student_rollouts = [r0, r1]
+                            c.round_student_eos_hits = [h0, h1]
                             c.round_primary_resp = r0
                             if not r0.strip():
                                 c.empty_count += 1
@@ -1767,14 +1794,16 @@ def run_resident_queue(
                     ]
                     max_tok = max(c.spec.max_new_tokens for c in tea_slots)
                     with disable_lora(model):
-                        t_texts, t_leaks = _batch_generate_prompts(
+                        t_texts, t_leaks, t_metas = _batch_generate_prompts(
                             model, tokenizer, model_family, t_prompts,
                             max_new_tokens=max_tok, device=device, do_sample=False,
+                            return_meta=True,
                         )
                     rtv_jobs: list[tuple[_SlotContext, str, int]] = []
-                    for c, txt, lk in zip(tea_slots, t_texts, t_leaks):
+                    for c, txt, lk, t_mt in zip(tea_slots, t_texts, t_leaks, t_metas):
                         c.think_leaks += lk
                         c.round_teacher_rollouts = [txt]
+                        c.round_teacher_eos_hits = [bool(t_mt["eos_hit"])]
                         if c.spec.method == "teacher_sft" and c.reused_dir is not None and not txt.strip():
                             c.empty_count += 1
                         if c.spec.method == "grasp_rtv":
@@ -1958,10 +1987,19 @@ def run_resident_queue(
                                     )
                             if c.dynamic_attempt == 0 and slot_i == 0:
                                 c.round_student_rollouts = [entry["text"]]
+                                c.round_student_eos_hits = [bool(entry["eos_hit"])]
                                 c.round_primary_resp = entry["text"]
                                 c.dynamic_sample_record["student_rollouts"] = [entry["text"]]
+                                c.dynamic_sample_record["student_eos_hits"] = [bool(entry["eos_hit"])]
                             # Never mutate pool or sample_record; pass shallow copy with dynamic rollout
-                            step_batch.append(dict(raw_item, student_rollouts=[entry["text"]]))
+                            step_batch.append(
+                                dict(
+                                    raw_item,
+                                    student_rollouts=[entry["text"]],
+                                    student_eos_hits=[bool(entry["eos_hit"])],
+                                    max_new_tokens=int(c.spec.max_new_tokens),
+                                )
+                            )
                             gid = entry["gen_id"]
                             reused = (gid in c.used_gen_ids) or (gid in c.dynamic_pending_used_ids)
                             if c.dynamic_mode == "online_fresh" and reused:
@@ -2036,6 +2074,7 @@ def run_resident_queue(
                             max_tokens_per_microbatch=int(cfg.max_tokens_per_microbatch),
                             max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
                             task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
+                            max_new_tokens=int(c.spec.max_new_tokens),
                         )
                         c.nan_count += nan_delta
                         if did_backward:
@@ -2179,9 +2218,14 @@ def run_resident_queue(
                         "round": c.round_idx,
                         "query": c.round_query,
                         "student_rollouts": c.round_student_rollouts,
+                        "student_eos_hits": c.round_student_eos_hits,
                         "teacher_rollouts": c.round_teacher_rollouts,
+                        "teacher_eos_hits": c.round_teacher_eos_hits,
+                        "max_new_tokens": int(c.spec.max_new_tokens),
                         "win_text": c.round_win_text,
                         "lose_text": c.round_lose_text,
+                        "win_eos_hit": c.round_win_eos_hit,
+                        "lose_eos_hit": c.round_lose_eos_hit,
                         "pos_text": c.round_pos_text,
                         "neg_text": c.round_neg_text,
                         "label": c.round_label,
@@ -2248,6 +2292,7 @@ def run_resident_queue(
                                 max_tokens_per_microbatch=mb_tok_limit,
                                 max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
                                 task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
+                                max_new_tokens=int(c.spec.max_new_tokens),
                             )
                             if lam is not None:
                                 step_stats["lambda_r"] = lam
@@ -2429,7 +2474,10 @@ def build_unit_specs(
     sim_model: str = "openai/gpt-6.1-sol",
     cache_dir: str | None = "outputs/pref_sdpo_main/_cache/api_cache",
     offline_mock_sim: bool = False,
-    protocol: str = "legacy",
+    protocol: str = "v4",
+    replay_mode: str = "historical_aligned",
+    teacher_support_weight: float = 0.5,
+    task_kl_scope: str = "teacher_only",
     max_rounds_override: int | None = None,
 ) -> list[UnitSpec]:
     """Expand (datasets x users x methods x seeds) into dependency-ordered UnitSpecs."""
@@ -2461,7 +2509,7 @@ def build_unit_specs(
                     )
                     needs: tuple[str, ...] = ()
                     reuse_from: str | None = None
-                    if method in ("online_icl", "teacher_sft"):
+                    if method in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style", "mirror"):
                         reuse_from = str(pref_dir)
                         if "pref_sdpo" in methods:
                             needs = (pref_uid,)
@@ -2481,7 +2529,10 @@ def build_unit_specs(
                             reuse_profile_from=reuse_from,
                             align_reused_profile=True,
                             require_valid_feedback=True,
+                            teacher_support_weight=float(teacher_support_weight),
+                            task_kl_scope=str(task_kl_scope),
                             protocol=protocol,
+                            replay_mode=replay_mode,
                             needs=needs,
                         )
                     )
@@ -2507,6 +2558,8 @@ def _expand_methods(raw: str) -> list[str]:
     for t in tokens:
         if t == "all_table1":
             out.extend(TABLE1_METHODS)
+        elif t == "zero_prompt_table1":
+            out.extend(m for m in TABLE1_METHODS if not uses_memory_prompt(m))
         elif t == "all":
             out.extend(ALL_METHODS)
         else:
@@ -2532,7 +2585,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--cache_dir", default="outputs/pref_sdpo_main/_cache/api_cache")
     p.add_argument("--anchor_cache_dir", default=str(_DEFAULT_ANCHOR_CACHE_DIR))
     p.add_argument("--offline_mock_sim", action="store_true")
-    p.add_argument("--protocol", default="legacy", choices=("legacy", "v4"))
+    p.add_argument("--protocol", default="v4", choices=("legacy", "v4"))
+    p.add_argument("--replay_mode", default="historical_aligned", choices=("historical_aligned", "refresh_current"))
+    p.add_argument("--teacher_support_weight", type=float, default=0.5)
+    p.add_argument("--task_kl_scope", default="teacher_only", choices=("teacher_only", "all"))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--gradient_checkpointing", action="store_true")
     p.add_argument("--max_rounds", type=int, default=None)
@@ -2551,6 +2607,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         cache_dir=args.cache_dir,
         offline_mock_sim=args.offline_mock_sim,
         protocol=args.protocol,
+        replay_mode=args.replay_mode,
+        teacher_support_weight=args.teacher_support_weight,
+        task_kl_scope=args.task_kl_scope,
         max_rounds_override=args.max_rounds,
     )
     cfg = EngineConfig(

@@ -27,4 +27,5 @@ def test_audit_d0_eos(tmp_path):
     assert out["total_interactions"] == 12
     assert out["total_tea_ge256_count"] == 6
     assert out["streams"]["hs2_concise"]["rubric_concise_keyword_pct"] == 100.0
-    assert out["code_audit"]["batched_ops_unconditional_include_eos_true"] is True
+    # Fixed post-M1g: batched_ops.py uses resolve_include_eos() to mask pseudo-EOS on truncated rollouts
+    assert out["code_audit"]["batched_ops_unconditional_include_eos_true"] is False

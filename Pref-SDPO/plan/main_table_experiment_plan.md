@@ -1,26 +1,28 @@
 # `Pref-SDPO`（暂定名）主表（Table 1）实验计划
 
-> **范围严格声明**：本计划**仅针对 ACL 8 页论文中的唯一主结果表（Table 1）**，不包含消融实验（Table 2）、机理可视化（Fig. 2–3）、通用能力/幻觉保真审计及扩展基线附录实验。所有实验均在 `Pref-SDPO/pref_sdpo/` 独立模块中运行，严禁修改既有基线文件。
+> **范围严格声明（2026-12-25 同步修订）**：本计划**仅针对论文正文中的唯一主结果表（Table 1，严格零提示推理协议）**；带特权文本档案的自教师参照 **`Online-ICL` ($P_u^*$)** 与真值上界 `Oracle-ICL` 统一归入**§5 分析实验（A5 师生内化缺口归因 + A6 零提示效率 Pareto 权衡）**，完整论文实验规划见 [full_paper_experiment_plan.md](./full_paper_experiment_plan.md)。所有实验均在 `Pref-SDPO/pref_sdpo/` 独立模块中运行，严禁修改既有基线文件。
 
 ---
 
-## 一、ACL 8 页主表（Table 1）精确结构与表头
+## 一、主表（Table 1）精确结构与表头（严格零提示协议）
 
-主表采用 ACL 双栏通栏表格（`\begin{table*}`），横向 **10 列**、纵向 **3 个基座 × 6 个方法 = 18 行**（注：`HypReflect` `2609.00251` 因无官方开源代码不纳入主表），全部汇报 **3 个独立随机种子（`seed ∈ {42, 123, 456}`）的 `Mean ± Std`**（正文 LaTeX 建议用紧凑下标形式 `XX.X_{\pm X.X}`），最优结果**加粗**，次优结果<u>下划线</u>，并与最强对比基线做配对 Bootstrap 95% CI 显著性检验（`*` 标注 $p < 0.05$）。
+主表采用双栏通栏表格（`\begin{table*}`），严格在**零提示推理（Bare-Query Inference，推理期 0 偏好提示 token）**协议下对比全部 **8 组零提示方法**（`Base` + 7 组参数化 TTA 方法；`HypReflect` 因无官方开源代码且推理带文本记忆不纳入主表；`Online-ICL` 作为带档案自教师参照不混入 Table 1，转入 §5 师生内化与效率 Pareto 分析）。全部汇报 **3 个独立随机种子（`seed ∈ {42, 123, 456}`）的 `Mean ± Std`**，最优结果**加粗**，次优结果<u>下划线</u>，并与最强零提示基线做配对 Bootstrap 95% CI 显著性检验（`*` 标注 $p < 0.05$）。
 
-| Backbone | Method | Mem | **PRELUDE**: Summ. ($\downarrow$) | **PRELUDE**: Email ($\downarrow$) | **PRELUDE**: Acc ($\uparrow$) | **HelpSteer2**: Crea. ($\uparrow$) | **HelpSteer2**: Conc. ($\uparrow$) | **HelpSteer2**: 2D-Conf. ($\uparrow$) | **Cost**: Tok / `ms` |
-|---|---|:---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Qwen2-7B-Instruct`** | `Base` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
-| | `Online-ICL` ($P_u^*$) | ✓ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `~88 / 48` |
-| | `Online-DPO` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
-| | `Teacher-SFT` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
-| | `GRASP-RTV` | ✗ | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
-| | **`Ours (Pref-SDPO)`** | **✗** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`32 / 37`** |
-| **`Qwen3-8B`** *(non-thinking)* | `Base` … `Ours` | ✗/✓ | `…` | `…` | `…` | `…` | `…` | `…` | `…` |
-| **`Llama-3.1-8B-Instruct`** | `Base` … `Ours` | ✗/✓ | `…` | `…` | `…` | `…` | `…` | `…` | `…` |
+| Backbone | Method (Zero-Prompt) | **PRELUDE**: Summ. ($\downarrow$) | **PRELUDE**: Email ($\downarrow$) | **PRELUDE**: Acc ($\uparrow$) | **HelpSteer2**: Crea. ($\uparrow$) | **HelpSteer2**: Conc. ($\uparrow$) | **HelpSteer2**: 2D-Conf. ($\uparrow$) | **Cost**: Tok / `ms` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen2-7B-Instruct`** | `Base` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `Online-DPO` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `Teacher-SFT` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `Teacher-Only JSD` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `GKD-style` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `GRASP-RTV` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | `MIRROR` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X` | `XX.X ± X.X` | `XX.X ± X.X` | `XX.X ± X.X` | `32 / 37` |
+| | **`Ours (Pref-SDPO E)`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`XX.X ± X.X`** | **`32 / 37`** |
+| **`Qwen3-8B`** *(non-thinking)* | `Base` … `Ours` | `…` | `…` | `…` | `…` | `…` | `…` | `…` |
+| **`Llama-3.1-8B-Instruct`** | `Base` … `Ours` | `…` | `…` | `…` | `…` | `…` | `…` | `…` |
 
 * **表头字段说明**：
-  * **Mem**：推理期是否在输入 Prompt 中携带文本偏好记忆（`✓` 表示携带，`✗` 表示零偏好提示）。
+  * **Zero-Prompt 协议**：Table 1 全员推理期均不携带文本偏好档案（`Mem = ✗`）；带终态编译档案 $P_u^*$ 的冻结自教师 `Online-ICL`（`Mem = ✓`）以 0 训练成本同步评测，统一在正文 §5（A5 内化率/双缺口归因 + A6 零提示效率 Pareto 图）中与 `Pref-SDPO (E)` 及 `Oracle-ICL` 对比。
   * **PRELUDE — Summ. / Email ($\downarrow$)**：在留出测试集上的零提示/测试期归一化 Levenshtein 编辑距离成本（百分制 $\times 100$，越低越好）。
   * **PRELUDE — Acc ($\uparrow$)**：Summarization 与 Email 两项留出测试集上的平均偏好满足通过率（`%`，由官方 `resolution_prompt` 经跨家族独立裁判判定）。
   * **HelpSteer2 — Crea. / Conc. / 2D-Conf. ($\uparrow$)**：`HelpSteer2` 官方验证集 447 道严格未见题上的 `ArmoRM instruction_following × 100`（`2D-Conf.` 为 `creative_concise` 与 `formal_concise` 两项的宏平均；同时记录跨家族 100 题双向盲评胜率与 `Concise` 的 `eos_stop_rate` 供正文与图表交叉佐证）。
@@ -70,18 +72,21 @@
 | `Qwen3-8B` | `bfloat16`，单卡 H100 80GB | **强制 `enable_thinking=False`** | 同家族跨代升级，关闭思维链保公平 |
 | `Llama-3.1-8B-Instruct` | `bfloat16`，单卡 H100 80GB | 识别 `<|eot_id|>` 作为唯一 EOS | 跨家族验证，严禁硬编码 `<|im_end|>` |
 
-### 2. 6 个对比臂（5 Representative Baselines + `Ours`）预算与机制锁定表
-所有参数方法统一注入相同的 LoRA 规格（全层 `q/k/v/o/gate/up/down_proj`, `r=8, alpha=16.0, dropout=0.05`）、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、推理前统一 `merge_lora_fp32`；在等交互轮数下对比（`PRELUDE` 40/50 轮，`HelpSteer2` 50 轮）：
-* **训练期 Anchor KL 正则池**（非评测基准）：所有在线 KL 正则方法均统一从 `PLLM-TTA/data/UltraFeedback_ultrachat.json`（3,845 条，与 `PRELUDE` 及 `HelpSteer2` 零重叠）中每步抽取 1 条通用问题执行 Anchor KL 回放，以防 LoRA 偏离基座通用能力。
+### 2. Table 1 的 8 个零提示对比臂（7 Baselines + `Ours`）及 §5 教师参照配置
+所有参数方法统一注入相同的 LoRA 规格（全层 `q/k/v/o/gate/up/down_proj`, `r=8, alpha=16.0, dropout=0.05`）、`lr=5e-5`、`steps_per_round=3`、`replay_k=3`、自然 EOS 掩码（`resolve_include_eos`）、推理前统一 `merge_lora_fp32`；在等交互轮数下对比（`PRELUDE` 40/50 轮，`HelpSteer2` 50 轮）：
+* **训练期 Anchor KL 正则池**（非评测基准）：所有在线 KL 正则方法均统一从 `PLLM-TTA/data/UltraFeedback_ultrachat.json`（3,845 条，与 `PRELUDE` 及 `HelpSteer2` 零重叠）中每步抽取 1 条通用问题执行 Anchor KL 回放（`beta_anc=0.03`），以防 LoRA 偏离基座通用能力。
 
-| 方法名 | 推理携带记忆 | `PRELUDE` 交互反馈与更新逻辑 | `HelpSteer2` 交互反馈与更新逻辑 | 核心对比角色 |
-|---|:---:|---|---|---|
-| `Base` | `✗` | 0 训练，裸问题零样本生成 | 0 训练，裸问题零样本生成 | 基座下界 |
-| `Online-ICL` ($P_u^*$) | `✓` | 推理时将与 `Ours` 完全一致的终态编译记忆 $P_u^*$ 拼入系统提示，不更新 LoRA | 同左 | **核心强无训练对照**（剥离参数内化 vs. 纯记忆收益） |
-| `Online-DPO` | `✗` | 在线采样 2 条回复由模拟器判定偏好的二选一（`0/1`）+ 长度归一化 DPO（`beta=2.0`）+ KL 锚定 | 50 轮 A/B 选择（0 批评）+ 长度归一化 DPO + KL 锚定 | **标量偏好优化派**（含直接构造 A/B 选择） |
-| `Teacher-SFT` | `✗` | 复用与 `Ours` 完全一致的编译记忆 $P_u^*$，由冻结自教师采样回答做标准 SFT 训 LoRA | 同左 | **离线硬标签模仿派**（隔离软分布自蒸馏 vs. 硬 SFT） |
-| `GRASP-RTV` | `✗` | 用开环总结记忆（无闭环可教性探针与诊断重写）+ 原版 **RTV 过滤**（本地冻结 LLM 裁判按准则覆盖度打分，仅当教师回答通过过滤时沿学生 on-policy 轨迹做 Forward-KL） | 同左 | **2026 准则自蒸馏 SOTA**（`2609.35262`） |
-| **`Ours (Pref-SDPO)`** | **`✗`** | 去话题结构化记忆（Edit-Diff 模式，M0 0-API 裁决锁定）+ **三维学生轨迹可教性闭环编译** + Mixed-Support Top-K JSD + Anchor-KL + `merge_lora_fp32` | 去话题结构化记忆（Critique 模式，M0 0-API 裁决锁定）+ **三维学生轨迹可教性闭环编译** + Mixed-Support Top-K JSD + Anchor-KL + `merge_lora_fp32` | **本文主方法** |
+| 方法名 | 落位 | `PRELUDE` 交互反馈与更新逻辑 | `HelpSteer2` 交互反馈与更新逻辑 | 核心对比角色 |
+|---|---|---|---|---|
+| `Base` | Table 1 (`Mem=✗`) | 0 训练，裸问题零样本生成 | 0 训练，裸问题零样本生成 | 零训练下界 |
+| `Online-DPO` | Table 1 (`Mem=✗`) | 在线采样 2 条回复由模拟器判定偏好的二选一（`0/1`）+ 长度归一化 DPO（`beta=2.0`）+ KL 锚定 | 50 轮 A/B 选择（0 批评）+ 长度归一化 DPO + KL 锚定 | 标量偏好优化派 |
+| `Teacher-SFT` | Table 1 (`Mem=✗`) | 复用与 `Ours` 同轮档案/教师回答做标准 CE SFT + KL 锚定 | 同左 | 离线硬标签模仿派 |
+| `Teacher-Only JSD` | Table 1 (`Mem=✗`) | 复用与 `Ours` 同轮档案/教师回答，仅教师轨迹 Top-K JSD + Teacher-only KL + Confidence | 同左 | 隔离学生轨迹 JSD 净贡献 |
+| `GKD-style` | Table 1 (`Mem=✗`) | 复用与 `Ours` 同轮档案/缓存学生轨迹，仅学生轨迹 Top-K JSD + 学生 KL（无教师支撑与解耦） | 同左 | 通用学生侧分布蒸馏派 |
+| `GRASP-RTV` | Table 1 (`Mem=✗`) | 开环总结记忆 + 原版 RTV 过滤 + 学生轨迹 Forward-KL + KL 锚定 | 同左 | 2026 准则自蒸馏 SOTA（`2609.35262`） |
+| `MIRROR` | Table 1 (`Mem=✗`) | 对齐官方 `external/MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + 学生轨迹 JSD | 同左（以同轮教师回答作参考解） | 2026 在线自教师蒸馏 SOTA（`2610.09795`） |
+| **`Ours (Pref-SDPO E)`** | **Table 1 (`Mem=✗`)** | `Evidence-Backed Dual-Store`（Edit-Diff 模式）+ 闭环三维可教性编译 + `50/50` 混合支撑 JSD + `Teacher-only` KL + Confidence + Anchor KL + `merge_lora_fp32` | 同左（Critique 模式） | **本文冻结主方法** |
+| `Online-ICL` ($P_u^*$) | **§5 分析 (`Mem=✓`)** | 0 训练，推理时拼入与 `Ours` 一致的终态编译档案 $P_u^*$（特权自教师参照） | 同左 | **不入 Table 1**；用于 §5 A5 内化率/双缺口归因与 A6 效率 Pareto 分析 |
 
 ---
 

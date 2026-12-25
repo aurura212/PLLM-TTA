@@ -56,6 +56,7 @@ from pref_sdpo.templates import (
     get_pad_token_id,
     infer_model_family,
     load_backbone,
+    resolve_include_eos,
     teacher_user,
 )
 from pref_sdpo.user_sim import UserSimulatorClient
@@ -147,8 +148,9 @@ def _generate_one(
     temperature: float = 0.7,
     top_p: float = 0.9,
     num_return_sequences: int = 1,
-) -> tuple[list[str], int]:
-    """Generate response(s) and return (texts, think_leaks)."""
+    return_meta: bool = False,
+) -> tuple[list[str], int] | tuple[list[str], int, list[bool]]:
+    """Generate response(s) and return (texts, think_leaks[, eos_hits])."""
     prompt_str = apply_chat_template_safe(
         tokenizer,
         model_family,
@@ -165,9 +167,11 @@ def _generate_one(
     attention_mask = torch.ones_like(input_ids)
     pad_id = get_pad_token_id(tokenizer)
 
+    eos_id = getattr(tokenizer, "eos_token_id", None)
     was_training = model.training
     model.eval()
     texts: list[str] = []
+    eos_hits: list[bool] = []
     leaks = 0
     try:
         gen_kwargs: dict[str, Any] = {
@@ -191,17 +195,37 @@ def _generate_one(
         out = model.generate(**gen_kwargs)
         for row in out:
             new_toks = row[len(prompt_ids) :].tolist()
-            txt = tokenizer.decode(new_toks, skip_special_tokens=True).strip()
+            eos_pos = next((i for i, t in enumerate(new_toks) if eos_id is not None and int(t) == int(eos_id)), None)
+            eos_hit = eos_pos is not None
+            eff_toks = new_toks[: eos_pos + 1] if eos_hit else new_toks
+            txt = tokenizer.decode(eff_toks, skip_special_tokens=True).strip()
             if model_family == "qwen3":
                 try:
-                    assert_no_thinking_leak(txt, new_toks, tokenizer)
+                    assert_no_thinking_leak(txt, eff_toks, tokenizer)
                 except AssertionError:
                     leaks += 1
             texts.append(txt)
+            eos_hits.append(bool(eos_hit))
     finally:
         if was_training:
             model.train()
+    if return_meta:
+        return texts, leaks, eos_hits
     return texts, leaks
+
+
+def _generate_with_meta(
+    model,
+    tokenizer,
+    model_family: str,
+    user_text: str,
+    **kwargs,
+) -> tuple[list[str], int, list[bool]]:
+    """Call _generate_one with return_meta=True while remaining compatible with 2-tuple stubs."""
+    res = _generate_one(model, tokenizer, model_family, user_text, return_meta=True, **kwargs)
+    if len(res) == 3:
+        return res[0], res[1], list(res[2])
+    return res[0], res[1], []
 
 
 def _compute_anchor_kl(
@@ -217,7 +241,7 @@ def _compute_anchor_kl(
     from pref_sdpo.lora import disable_lora
 
     with disable_lora(model):
-        texts, _ = _generate_one(
+        texts, _, eos_hits = _generate_with_meta(
             model,
             tokenizer,
             model_family,
@@ -228,7 +252,13 @@ def _compute_anchor_kl(
     ans = texts[0] if texts else ""
     if not ans:
         return torch.zeros((), device=device, dtype=torch.float32)
-    al = align_response(tokenizer, model_family, anchor_query, ans, include_eos=True)
+    inc_eos = resolve_include_eos(
+        tokenizer,
+        ans,
+        eos_hit=eos_hits[0] if eos_hits else None,
+        max_new_tokens=max_new_tokens,
+    )
+    al = align_response(tokenizer, model_family, anchor_query, ans, include_eos=inc_eos)
     ids = torch.tensor([al["full_ids"]], dtype=torch.long, device=device)
     with disable_lora(model), torch.no_grad():
         ref_logits = model(input_ids=ids, use_cache=False).logits[0, al["logit_start"] : al["logit_end"]]
@@ -699,15 +729,19 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
         progress(round=idx, phase="student", timing=gpu_slot.timing())
         # 1) Student rollout(s)
         student_rollouts: list[str] = []
+        student_eos_hits: list[bool] = []
         win_text, lose_text, label = "", "", None
+        win_eos_hit: bool | None = None
+        lose_eos_hit: bool | None = None
         generation_started = gpu_slot.phase_start()
 
         if cfg.method == "teacher_sft" and reusing_profile:
             # Reused-profile Teacher-SFT: skip simulated-user API calls and compile; sample frozen self-teacher directly
             student_rollouts = []
+            student_eos_hits = []
             primary_resp = ""
         elif cfg.method == "online_dpo":
-            pair, leaks = _generate_one(
+            pair, leaks, pair_hits = _generate_with_meta(
                 model,
                 tokenizer,
                 model_family,
@@ -719,16 +753,20 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
             think_leaks += leaks
             r0 = pair[0] if len(pair) > 0 else ""
             r1 = pair[1] if len(pair) > 1 else r0
+            h0 = pair_hits[0] if len(pair_hits) > 0 else None
+            h1 = pair_hits[1] if len(pair_hits) > 1 else h0
             student_rollouts = [r0, r1]
+            student_eos_hits = [bool(h0), bool(h1)] if (h0 is not None and h1 is not None) else []
             attr = item["user_pref"] if is_prelude else item["attribute"]
             with gpu_slot.simulator_wait():
                 label = sim_client.simulate_ab_choice(query, r0, r1, attr)
             win_text, lose_text = (r0, r1) if label == 0 else (r1, r0)
+            win_eos_hit, lose_eos_hit = (h0, h1) if label == 0 else (h1, h0)
             primary_resp = student_rollouts[0] if student_rollouts else ""
             if not primary_resp.strip():
                 empty_count += 1
         else:
-            outs, leaks = _generate_one(
+            outs, leaks, out_hits = _generate_with_meta(
                 model,
                 tokenizer,
                 model_family,
@@ -738,6 +776,7 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
             )
             think_leaks += leaks
             student_rollouts = outs
+            student_eos_hits = [bool(h) for h in out_hits]
             primary_resp = student_rollouts[0] if student_rollouts else ""
             if not primary_resp.strip():
                 empty_count += 1
@@ -815,9 +854,14 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
             "round": idx,
             "query": query,
             "student_rollouts": student_rollouts,
+            "student_eos_hits": student_eos_hits,
             "teacher_rollouts": [],
+            "teacher_eos_hits": [],
+            "max_new_tokens": int(cfg.max_new_tokens),
             "win_text": win_text,
             "lose_text": lose_text,
+            "win_eos_hit": win_eos_hit,
+            "lose_eos_hit": lose_eos_hit,
             "pos_text": pos_text,
             "neg_text": neg_text,
             "label": label,
@@ -888,11 +932,13 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
         progress(phase="teacher")
         # 4) Teacher support rollout (generated strictly from this round's final active_rubric)
         teacher_rollouts: list[str] = []
+        teacher_eos_hits: list[bool] = []
         if source_rows:
             source_row = source_rows[idx - 1]
             if source_row["query"] != query or source_row["teacher_rubric_hash"] != _rubric_hash(current_rubric):
                 raise ValueError("SFT source mismatch")
             teacher_rollouts = source_row["teacher_rollouts"]
+            teacher_eos_hits = list(source_row.get("teacher_eos_hits") or [])
             confidence_weight = source_row["confidence_weight"]
         elif (current_rubric.strip() or reused_schedule is not None) and cfg.method in (
             "pref_sdpo",
@@ -908,7 +954,7 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
             generation_started = gpu_slot.phase_start()
             teacher_prompt = teacher_user(query, guideline=current_rubric) if current_rubric.strip() else query
             with gpu_slot.teacher_generation(), (disable_lora(model) if parametric else torch.no_grad()):
-                t_outs, t_leaks = _generate_one(
+                t_outs, t_leaks, t_hits = _generate_with_meta(
                     model,
                     tokenizer,
                     model_family,
@@ -918,12 +964,14 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
                 )
             think_leaks += t_leaks
             teacher_rollouts = t_outs
+            teacher_eos_hits = [bool(h) for h in t_hits]
             if cfg.method == "teacher_sft" and reusing_profile and not (teacher_rollouts and teacher_rollouts[0].strip()):
                 empty_count += 1
             gpu_slot.finish_phase("teacher_generation_wall_sec", generation_started)
 
         sample_record["confidence_weight"] = confidence_weight
         sample_record["teacher_rollouts"] = teacher_rollouts
+        sample_record["teacher_eos_hits"] = teacher_eos_hits
         sample_record["active_rubric_hash"] = _rubric_hash(current_rubric)
         sample_record["teacher_rubric_hash"] = _rubric_hash(current_rubric) if teacher_rollouts else ""
         if cfg.method == "grasp_rtv":
@@ -987,9 +1035,10 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
                         diagnostics=stats["diagnostics"] if v4 and idx % 10 == 0 and slot == attempt == 0 else None,
                         device=device,
                         beta_kl=cfg.beta_kl,
-                        confidence_weight=confidence if cfg.method == "pref_sdpo" else 1.0,
+                        confidence_weight=confidence if cfg.method in ("pref_sdpo", "teacher_only_jsd") else 1.0,
                         teacher_support_weight=cfg.teacher_support_weight,
                         jsd_scale=cfg.jsd_scale,
+                        max_new_tokens=cfg.max_new_tokens,
                     )
                     for key in ("loss_distill", "loss_kl", "loss_sft", "loss_dpo"):
                         if key in details:

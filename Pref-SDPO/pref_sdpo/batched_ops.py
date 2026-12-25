@@ -29,6 +29,7 @@ from pref_sdpo.templates import (
     apply_chat_template_safe,
     assert_no_thinking_leak,
     get_pad_token_id,
+    resolve_include_eos,
     teacher_user,
 )
 
@@ -56,6 +57,7 @@ class AnchorResponseCache:
         self.max_new_tokens = int(max_new_tokens)
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.responses: dict[str, str] = {}
+        self.eos_hits: dict[str, bool | None] = {}
         self.aligned: dict[str, dict[str, Any] | None] = {}
         self._load()
 
@@ -73,6 +75,8 @@ class AnchorResponseCache:
                 ):
                     q = str(row["query"])
                     self.responses[q] = str(row.get("response", ""))
+                    if "eos_hit" in row:
+                        self.eos_hits[q] = bool(row["eos_hit"])
 
     def _append_rows(self, rows: Sequence[dict[str, Any]]) -> None:
         if self.cache_path is None or not rows:
@@ -91,7 +95,13 @@ class AnchorResponseCache:
         if not ans:
             self.aligned[query] = None
             return None
-        al = align_response(tokenizer, self.model_family, query, ans, include_eos=True)
+        inc_eos = resolve_include_eos(
+            tokenizer,
+            ans,
+            eos_hit=self.eos_hits.get(query),
+            max_new_tokens=self.max_new_tokens,
+        )
+        al = align_response(tokenizer, self.model_family, query, ans, include_eos=inc_eos)
         self.aligned[query] = al
         return al
 
@@ -155,10 +165,14 @@ class AnchorResponseCache:
                     )
                     for q, seq in zip(chunk, gen[:, p_width:]):
                         toks = seq.tolist()
+                        eos_hit = (eos_id is not None) and (eos_id in toks)
+                        if eos_hit:
+                            toks = toks[: toks.index(eos_id) + 1]
                         txt = tokenizer.decode(toks, skip_special_tokens=True).strip()
                         if self.model_family == "qwen3":
                             assert_no_thinking_leak(txt, toks, tokenizer)
                         self.responses[q] = txt
+                        self.eos_hits[q] = bool(eos_hit)
                         added_rows.append(
                             {
                                 "backbone": self.backbone,
@@ -166,6 +180,7 @@ class AnchorResponseCache:
                                 "max_new_tokens": self.max_new_tokens,
                                 "query": q,
                                 "response": txt,
+                                "eos_hit": bool(eos_hit),
                             }
                         )
         finally:
@@ -271,17 +286,27 @@ def _build_slot_spec(
     tokenizer,
     model_family: str,
     weight_seed: int,
+    max_new_tokens: int | None = None,
 ) -> dict[str, Any]:
     q = b_item["query"]
     has_g = bool(guideline and guideline.strip())
+    eff_max_tok = b_item.get("max_new_tokens") or max_new_tokens
+    stu_eos_hits = b_item.get("student_eos_hits") or ()
+    tea_eos_hits = b_item.get("teacher_eos_hits") or ()
 
     if method == "online_dpo":
         win_txt = str(b_item.get("win_text") or "").strip()
         lose_txt = str(b_item.get("lose_text") or "").strip()
         if not win_txt or not lose_txt:
             return {"active": False, "zero_keys": ("loss_dpo", "loss_kl")}
-        w_al = align_response(tokenizer, model_family, q, win_txt, include_eos=True)
-        l_al = align_response(tokenizer, model_family, q, lose_txt, include_eos=True)
+        w_eos = resolve_include_eos(
+            tokenizer, win_txt, eos_hit=b_item.get("win_eos_hit"), max_new_tokens=eff_max_tok
+        )
+        l_eos = resolve_include_eos(
+            tokenizer, lose_txt, eos_hit=b_item.get("lose_eos_hit"), max_new_tokens=eff_max_tok
+        )
+        w_al = align_response(tokenizer, model_family, q, win_txt, include_eos=w_eos)
+        l_al = align_response(tokenizer, model_family, q, lose_txt, include_eos=l_eos)
         return {
             "active": True,
             "kind": "online_dpo",
@@ -296,7 +321,13 @@ def _build_slot_spec(
         tea_rollouts = [t for t in (b_item.get("teacher_rollouts") or []) if t and t.strip()]
         if not tea_rollouts:
             return {"active": False, "zero_keys": ("loss_sft", "loss_kl")}
-        al = align_response(tokenizer, model_family, q, tea_rollouts[0], include_eos=True)
+        t_eos = resolve_include_eos(
+            tokenizer,
+            tea_rollouts[0],
+            eos_hit=tea_eos_hits[0] if len(tea_eos_hits) > 0 else None,
+            max_new_tokens=eff_max_tok,
+        )
+        al = align_response(tokenizer, model_family, q, tea_rollouts[0], include_eos=t_eos)
         return {
             "active": True,
             "kind": "teacher_sft",
@@ -322,14 +353,22 @@ def _build_slot_spec(
                 fb = f"User revised the draft to match preferred style: {pos_txt[:240]}"
         if not fb:
             return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
-        rollouts = stu_rollouts[:1] + tea_rollouts[:1]
-        if not rollouts:
+        rollout_pairs = (
+            [(stu_rollouts[0], stu_eos_hits[0] if len(stu_eos_hits) > 0 else None)] if stu_rollouts else []
+        ) + (
+            [(tea_rollouts[0], tea_eos_hits[0] if len(tea_eos_hits) > 0 else None)] if tea_rollouts else []
+        )
+        if not rollout_pairs:
             return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
         s_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         t_guideline = f"{guideline}\n- Turn-specific user feedback to satisfy: {fb[:240]}"
         t_prompt = teacher_user(q, guideline=t_guideline, mode="guideline_induced")
-        s_als = [align_response(tokenizer, model_family, s_prompt, txt, include_eos=True) for txt in rollouts]
-        t_als = [align_response(tokenizer, model_family, t_prompt, txt, include_eos=True) for txt in rollouts]
+        s_als = []
+        t_als = []
+        for txt, hit in rollout_pairs:
+            inc_eos = resolve_include_eos(tokenizer, txt, eos_hit=hit, max_new_tokens=eff_max_tok)
+            s_als.append(align_response(tokenizer, model_family, s_prompt, txt, include_eos=inc_eos))
+            t_als.append(align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos))
         return {
             "active": True,
             "kind": "hyp_reflect",
@@ -343,12 +382,21 @@ def _build_slot_spec(
             rtv_ok = bool(b_item["rtv_passed"])
         else:
             rtv_ok = any(grasp_rtv_filter(t, guideline) for t in tea_rollouts)
-        rollouts = stu_rollouts[:1] if stu_rollouts else tea_rollouts[:1]
-        if not rtv_ok or not rollouts:
+        if stu_rollouts:
+            rollout_pairs = [(stu_rollouts[0], stu_eos_hits[0] if len(stu_eos_hits) > 0 else None)]
+        elif tea_rollouts:
+            rollout_pairs = [(tea_rollouts[0], tea_eos_hits[0] if len(tea_eos_hits) > 0 else None)]
+        else:
+            rollout_pairs = []
+        if not rtv_ok or not rollout_pairs:
             return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
-        s_als = [align_response(tokenizer, model_family, q, txt, include_eos=True) for txt in rollouts]
-        t_als = [align_response(tokenizer, model_family, t_prompt, txt, include_eos=True) for txt in rollouts]
+        s_als = []
+        t_als = []
+        for txt, hit in rollout_pairs:
+            inc_eos = resolve_include_eos(tokenizer, txt, eos_hit=hit, max_new_tokens=eff_max_tok)
+            s_als.append(align_response(tokenizer, model_family, q, txt, include_eos=inc_eos))
+            t_als.append(align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos))
         return {
             "active": True,
             "kind": "grasp_rtv",
@@ -363,9 +411,15 @@ def _build_slot_spec(
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         s_als = []
         t_als = []
-        for txt in tea_rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(tea_rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=tea_eos_hits[i] if i < len(tea_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(
                     f"Student/teacher EOS tokenization mismatch on round={b_item.get('round')}"
@@ -388,9 +442,15 @@ def _build_slot_spec(
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         s_als = []
         t_als = []
-        for txt in stu_rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(stu_rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=stu_eos_hits[i] if i < len(stu_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(
                     f"Student/teacher EOS tokenization mismatch on round={b_item.get('round')}"
@@ -413,9 +473,15 @@ def _build_slot_spec(
         t_prompt = build_mirror_teacher_user(q, ref_txt)
         s_als = []
         t_als = []
-        for txt in stu_rollouts[:1]:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(stu_rollouts[:1]):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=stu_eos_hits[i] if i < len(stu_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(
                     f"MIRROR tokenization mismatch on round={b_item.get('round')}"
@@ -438,10 +504,19 @@ def _build_slot_spec(
     stu_t_als: list[dict[str, Any]] = []
     tea_s_als: list[dict[str, Any]] = []
     tea_t_als: list[dict[str, Any]] = []
-    for is_tea, rollouts in ((False, stu_rollouts), (True, tea_rollouts)):
-        for txt in rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+    for is_tea, rollouts, eos_list in (
+        (False, stu_rollouts, stu_eos_hits),
+        (True, tea_rollouts, tea_eos_hits),
+    ):
+        for i, txt in enumerate(rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=eos_list[i] if i < len(eos_list) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(
                     f"Student/teacher EOS tokenization mismatch on round={b_item.get('round')}"
@@ -646,6 +721,7 @@ def execute_batched_optimizer_step(
     max_tokens_per_microbatch: int = 4096,
     max_seqs_per_microbatch: int = 16,
     task_kl_scope: str = "all",
+    max_new_tokens: int | None = None,
 ) -> tuple[bool, float, dict[str, Any], int]:
     """Execute one optimizer accumulation step across batch items using microbatched forward/backward."""
     require_gpu_guard(device, locked=True)
@@ -682,6 +758,7 @@ def execute_batched_optimizer_step(
             tokenizer=tokenizer,
             model_family=model_family,
             weight_seed=seed * 100000 + round_idx * 100 + attempt * 10 + slot_idx * 2,
+            max_new_tokens=max_new_tokens,
         )
         spec["slot_idx"] = slot_idx
         specs.append(spec)

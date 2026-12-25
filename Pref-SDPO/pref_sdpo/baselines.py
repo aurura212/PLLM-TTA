@@ -19,7 +19,7 @@ from pref_sdpo.losses import (
     topk_reverse_kl,
 )
 from pref_sdpo.memory import local_frozen_chat
-from pref_sdpo.templates import align_response, teacher_user
+from pref_sdpo.templates import align_response, resolve_include_eos, teacher_user
 
 ALL_METHODS = (
     "base",
@@ -257,6 +257,7 @@ def compute_method_sample_loss(
     weight_seed: int = 0,
     diagnostics: list | None = None,
     attention_policy: str = "default",
+    max_new_tokens: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute per-sample training loss for Pref-SDPO and all parametric baselines."""
     def policy(model, aligned, device):
@@ -266,14 +267,23 @@ def compute_method_sample_loss(
     zero = torch.zeros((), device=device, dtype=torch.float32)
     q = sample["query"]
     has_g = bool(guideline and guideline.strip())
+    eff_max_tok = sample.get("max_new_tokens") or max_new_tokens
+    stu_eos_hits = sample.get("student_eos_hits") or ()
+    tea_eos_hits = sample.get("teacher_eos_hits") or ()
 
     if method == "online_dpo":
         win_txt = str(sample.get("win_text") or "").strip()
         lose_txt = str(sample.get("lose_text") or "").strip()
         if not win_txt or not lose_txt:
             return zero, {"loss_dpo": 0.0, "loss_kl": 0.0}
-        w_al = align_response(tokenizer, model_family, q, win_txt, include_eos=True)
-        l_al = align_response(tokenizer, model_family, q, lose_txt, include_eos=True)
+        w_eos = resolve_include_eos(
+            tokenizer, win_txt, eos_hit=sample.get("win_eos_hit"), max_new_tokens=eff_max_tok
+        )
+        l_eos = resolve_include_eos(
+            tokenizer, lose_txt, eos_hit=sample.get("lose_eos_hit"), max_new_tokens=eff_max_tok
+        )
+        w_al = align_response(tokenizer, model_family, q, win_txt, include_eos=w_eos)
+        l_al = align_response(tokenizer, model_family, q, lose_txt, include_eos=l_eos)
         with disable_lora(model), torch.no_grad():
             ref_w = _response_logits(model, w_al, device)
             ref_l = _response_logits(model, l_al, device)
@@ -293,7 +303,13 @@ def compute_method_sample_loss(
         if not tea_rollouts:
             return zero, {"loss_sft": 0.0, "loss_kl": 0.0}
         t_txt = tea_rollouts[0]
-        al = align_response(tokenizer, model_family, q, t_txt, include_eos=True)
+        t_eos = resolve_include_eos(
+            tokenizer,
+            t_txt,
+            eos_hit=tea_eos_hits[0] if len(tea_eos_hits) > 0 else None,
+            max_new_tokens=eff_max_tok,
+        )
+        al = align_response(tokenizer, model_family, q, t_txt, include_eos=t_eos)
         with disable_lora(model), torch.no_grad():
             ref_logits = _response_logits(model, al, device)
         pol_logits = policy(model, al, device)
@@ -324,9 +340,14 @@ def compute_method_sample_loss(
         t_prompt = teacher_user(q, guideline=t_guideline, mode="guideline_induced")
         terms: list[torch.Tensor] = []
         kl_terms: list[torch.Tensor] = []
-        for txt in (stu_rollouts[:1] + tea_rollouts[:1]):
-            s_al = align_response(tokenizer, model_family, s_prompt, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for txt, hit in (
+            [(stu_rollouts[0], stu_eos_hits[0] if len(stu_eos_hits) > 0 else None)] if stu_rollouts else []
+        ) + (
+            [(tea_rollouts[0], tea_eos_hits[0] if len(tea_eos_hits) > 0 else None)] if tea_rollouts else []
+        ):
+            inc_eos = resolve_include_eos(tokenizer, txt, eos_hit=hit, max_new_tokens=eff_max_tok)
+            s_al = align_response(tokenizer, model_family, s_prompt, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             with disable_lora(model), torch.no_grad():
                 ref_l = _response_logits(model, s_al, device)
                 tea_l = _response_logits(model, t_al, device)
@@ -347,15 +368,19 @@ def compute_method_sample_loss(
             rtv_ok = any(grasp_rtv_filter(t, guideline) for t in tea_rollouts)
         if not rtv_ok:
             return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
-        rollouts = stu_rollouts[:1] if stu_rollouts else tea_rollouts[:1]
-        if not rollouts:
+        if stu_rollouts:
+            rollout_pairs = [(stu_rollouts[0], stu_eos_hits[0] if len(stu_eos_hits) > 0 else None)]
+        elif tea_rollouts:
+            rollout_pairs = [(tea_rollouts[0], tea_eos_hits[0] if len(tea_eos_hits) > 0 else None)]
+        else:
             return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         terms = []
         kl_terms = []
-        for txt in rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for txt, hit in rollout_pairs:
+            inc_eos = resolve_include_eos(tokenizer, txt, eos_hit=hit, max_new_tokens=eff_max_tok)
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             with disable_lora(model), torch.no_grad():
                 ref_l = _response_logits(model, s_al, device)
                 tea_l = _response_logits(model, t_al, device)
@@ -373,9 +398,15 @@ def compute_method_sample_loss(
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         tea_jsd = []
         kl_terms = []
-        for txt in tea_rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(tea_rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=tea_eos_hits[i] if i < len(tea_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(f"Student/teacher EOS tokenization mismatch on round={sample.get('round')}")
             with disable_lora(model), torch.no_grad():
@@ -400,9 +431,15 @@ def compute_method_sample_loss(
         t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
         stu_jsd = []
         kl_terms = []
-        for txt in stu_rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(stu_rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=stu_eos_hits[i] if i < len(stu_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(f"Student/teacher EOS tokenization mismatch on round={sample.get('round')}")
             with disable_lora(model), torch.no_grad():
@@ -429,9 +466,15 @@ def compute_method_sample_loss(
         t_prompt = build_mirror_teacher_user(q, ref_txt)
         was_training = model.training
         terms = []
-        for txt in stu_rollouts[:1]:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+        for i, txt in enumerate(stu_rollouts[:1]):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=stu_eos_hits[i] if i < len(stu_eos_hits) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(f"MIRROR tokenization mismatch on round={sample.get('round')}")
             model.eval()
@@ -451,10 +494,19 @@ def compute_method_sample_loss(
     stu_jsd: list[torch.Tensor] = []
     tea_jsd: list[torch.Tensor] = []
     kl_terms = []
-    for is_tea, rollouts in ((False, stu_rollouts), (True, tea_rollouts)):
-        for txt in rollouts:
-            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
-            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+    for is_tea, rollouts, eos_list in (
+        (False, stu_rollouts, stu_eos_hits),
+        (True, tea_rollouts, tea_eos_hits),
+    ):
+        for i, txt in enumerate(rollouts):
+            inc_eos = resolve_include_eos(
+                tokenizer,
+                txt,
+                eos_hit=eos_list[i] if i < len(eos_list) else None,
+                max_new_tokens=eff_max_tok,
+            )
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=inc_eos)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=inc_eos)
             if s_al["response_ids"] != t_al["response_ids"]:
                 raise AssertionError(f"Student/teacher EOS tokenization mismatch on round={sample.get('round')}")
             with disable_lora(model), torch.no_grad():

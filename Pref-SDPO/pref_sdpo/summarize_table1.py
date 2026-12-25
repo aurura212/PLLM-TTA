@@ -263,8 +263,16 @@ def summarize_directory(
 
     # Paired bootstrap checks for Pref-SDPO vs baselines aligned strictly by common seed IDs
     sig_tests: dict[str, Any] = {}
-    compare_baselines = ("online_icl", "grasp_rtv", "teacher_sft", "online_dpo")
-    compare_metrics = ("hs2_conc", "hs2_2d_conf", "prelude_summ", "prelude_email", "prelude_acc")
+    compare_baselines = (
+        "online_icl",
+        "grasp_rtv",
+        "mirror",
+        "teacher_only_jsd",
+        "gkd_style",
+        "teacher_sft",
+        "online_dpo",
+    )
+    compare_metrics = ("hs2_crea", "hs2_conc", "hs2_2d_conf", "prelude_summ", "prelude_email", "prelude_acc")
     for bb in backbones:
         ours_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == "pref_sdpo"), None)
         if ours_row is None:
@@ -292,37 +300,56 @@ def summarize_directory(
     }
     (dest / "table1.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # Markdown Table 1
+    zero_prompt_rows = [r for r in rows_out if not r["mem"]]
+    privileged_rows = [r for r in rows_out if r["mem"]]
+
+    # Markdown Table 1 (Zero-Prompt Methods only; Online-ICL separated for §5 A5/A6)
     md = [
-        "# Table 1 Summary",
+        "# Table 1 Summary (Zero-Prompt Methods)",
         "",
-        "| Backbone | Method | Mem | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D-Conf. (↑) | Cost (Tok / ms) |",
-        "|---|---|:---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Backbone | Method | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D-Conf. (↑) | Cost (Tok / ms) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for r in rows_out:
-        mem_s = "✓" if r["mem"] else "✗"
+    for r in zero_prompt_rows:
         tok_s = f"{r['cost_tok']:.0f}" if r["cost_tok"] is not None else "-"
         ms_s = f"{r['cost_ms']:.1f}" if r["cost_ms"] is not None else "-"
         md.append(
-            f"| `{r['backbone']}` | `{r['method']}` | {mem_s} | "
+            f"| `{r['backbone']}` | `{r['method']}` | "
             f"{_fmt_ms(*r['prelude_summ'])} | {_fmt_ms(*r['prelude_email'])} | {_fmt_ms(*r['prelude_acc'])} | "
             f"{_fmt_ms(*r['hs2_crea'])} | {_fmt_ms(*r['hs2_conc'])} | {_fmt_ms(*r['hs2_2d_conf'])} | "
             f"{tok_s} / {ms_s} |"
         )
+    if privileged_rows:
+        md.extend(
+            [
+                "",
+                "## Privileged Self-Teacher Reference (§5 Analysis: A5/A6, Mem = ✓)",
+                "",
+                "| Backbone | Method | PRELUDE Summ. (↓) | PRELUDE Email (↓) | PRELUDE Acc (↑) | HS2 Crea. (↑) | HS2 Conc. (↑) | HS2 2D-Conf. (↑) | Cost (Tok / ms) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in privileged_rows:
+            tok_s = f"{r['cost_tok']:.0f}" if r["cost_tok"] is not None else "-"
+            ms_s = f"{r['cost_ms']:.1f}" if r["cost_ms"] is not None else "-"
+            md.append(
+                f"| `{r['backbone']}` | `{r['method']}` | "
+                f"{_fmt_ms(*r['prelude_summ'])} | {_fmt_ms(*r['prelude_email'])} | {_fmt_ms(*r['prelude_acc'])} | "
+                f"{_fmt_ms(*r['hs2_crea'])} | {_fmt_ms(*r['hs2_conc'])} | {_fmt_ms(*r['hs2_2d_conf'])} | "
+                f"{tok_s} / {ms_s} |"
+            )
     (dest / "table1.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
-    # LaTeX Table 1
+    # LaTeX Table 1 (Strictly Zero-Prompt Methods, no Mem column)
     tex = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\begin{tabular}{llccccccc}",
+        r"\begin{tabular}{llcccccc}",
         r"\toprule",
-        r"Backbone & Method & Mem & Summ. $\downarrow$ & Email $\downarrow$ & Acc $\uparrow$ & Crea. $\uparrow$ & Conc. $\uparrow$ & 2D-Conf. $\uparrow$ \\",
+        r"Backbone & Method & Summ. $\downarrow$ & Email $\downarrow$ & Acc $\uparrow$ & Crea. $\uparrow$ & Conc. $\uparrow$ & 2D-Conf. $\uparrow$ \\",
         r"\midrule",
     ]
-    for r in rows_out:
-        mem_s = r"\checkmark" if r["mem"] else r"\texttimes"
-
+    for r in zero_prompt_rows:
         def _lfmt(pair):
             m, s = pair
             if m is None:
@@ -332,7 +359,7 @@ def summarize_directory(
         bb_tex = r["backbone"].replace("_", "\\_")
         m_tex = r["method"].replace("_", "\\_")
         tex.append(
-            f"{bb_tex} & {m_tex} & {mem_s} & "
+            f"{bb_tex} & {m_tex} & "
             f"{_lfmt(r['prelude_summ'])} & {_lfmt(r['prelude_email'])} & {_lfmt(r['prelude_acc'])} & "
             f"{_lfmt(r['hs2_crea'])} & {_lfmt(r['hs2_conc'])} & {_lfmt(r['hs2_2d_conf'])} \\\\"
         )

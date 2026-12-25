@@ -133,6 +133,22 @@ def assert_no_thinking_leak(
                 raise AssertionError(f"Thinking tag {tag!r} leaked in raw token decode: {raw_decoded[:120]!r}")
 
 
+def resolve_include_eos(
+    tokenizer,
+    response: str,
+    *,
+    eos_hit: bool | None = None,
+    max_new_tokens: int | None = None,
+) -> bool:
+    """Return False when a response was truncated at max_new_tokens without natural EOS."""
+    if eos_hit is not None:
+        return bool(eos_hit)
+    if max_new_tokens is not None and int(max_new_tokens) > 0:
+        tok_ids = as_id_list(tokenizer.encode(str(response), add_special_tokens=False))
+        return len(tok_ids) < int(max_new_tokens)
+    return True
+
+
 def align_response(
     tokenizer,
     model_family: str,

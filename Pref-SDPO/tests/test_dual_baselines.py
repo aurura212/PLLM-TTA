@@ -172,3 +172,146 @@ def test_batched_slot_spec_matches_baselines():
         assert torch.isfinite(loss)
         if spec["kind"] == "mirror":
             assert info["loss_kl"] == 0.0
+
+
+def test_pseudo_eos_masking_on_truncated_rollouts():
+    tok = _ToyTokenizer()
+    eos_id = tok.eos_token_id
+
+    # 1) Explicit eos_hits=False masks synthetic EOS across batched_ops & baselines
+    trunc_sample = {
+        "round": 1,
+        "query": "hi",
+        "student_rollouts": ["abcd"],
+        "student_eos_hits": [False],
+        "teacher_rollouts": ["efgh"],
+        "teacher_eos_hits": [False],
+        "pos_text": "ijkl",
+    }
+    spec_e = _build_slot_spec(
+        trunc_sample, method="pref_sdpo", guideline="g", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=7,
+    )
+    assert all(eos_id not in al["response_ids"] for al in spec_e["pol_als"])
+    assert len(spec_e["pol_als"][0]["response_ids"]) == 4
+
+    spec_sft = _build_slot_spec(
+        trunc_sample, method="teacher_sft", guideline="g", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=7,
+    )
+    assert eos_id not in spec_sft["al"]["response_ids"]
+
+    spec_m = _build_slot_spec(
+        trunc_sample, method="mirror", guideline="g", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=7,
+    )
+    assert eos_id not in spec_m["pol_als"][0]["response_ids"]
+
+    # 2) Natural EOS (eos_hits=True) preserves trailing EOS token
+    nat_sample = dict(trunc_sample, student_eos_hits=[True], teacher_eos_hits=[True])
+    spec_nat = _build_slot_spec(
+        nat_sample, method="pref_sdpo", guideline="g", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=7,
+    )
+    assert all(al["response_ids"][-1] == eos_id for al in spec_nat["pol_als"])
+
+    # 3) Fallback without eos_hits uses max_new_tokens cap
+    no_hits = {
+        "round": 2,
+        "query": "hi",
+        "student_rollouts": ["abcd"],
+        "teacher_rollouts": ["ef"],
+    }
+    spec_fb = _build_slot_spec(
+        no_hits, method="pref_sdpo", guideline="g", confidence=1.0,
+        tokenizer=tok, model_family="qwen2", weight_seed=7, max_new_tokens=4,
+    )
+    # student len 4 >= 4 -> truncated (no EOS); teacher len 2 < 4 -> natural (keep EOS)
+    assert eos_id not in spec_fb["pol_als"][0]["response_ids"]
+    assert spec_fb["pol_als"][1]["response_ids"][-1] == eos_id
+
+    # 4) compute_method_sample_loss respects max_new_tokens / eos_hits cleanly
+    model = _ToyLM()
+    loss, _ = compute_method_sample_loss(
+        model, tok, "qwen2", trunc_sample, method="pref_sdpo",
+        guideline="g", device=torch.device("cpu"), topk=8,
+    )
+    assert torch.isfinite(loss)
+
+
+def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
+    from pref_sdpo.resident_engine import _expand_methods, build_unit_specs
+
+    zp = _expand_methods("zero_prompt_table1")
+    assert len(zp) == 8
+    assert "online_icl" not in zp
+    assert "pref_sdpo" in zp and "mirror" in zp and "gkd_style" in zp
+
+    specs = build_unit_specs(
+        backbone="qwen2_7b",
+        datasets=["hs2_concise", "prelude_summ", "prelude_email"],
+        methods=list(TABLE1_METHODS),
+        seeds=[42],
+        output_root=tmp_path / "m2_main" / "qwen2_7b",
+    )
+    by_key = {(s.dataset, s.user_id, s.method): s for s in specs}
+
+    # Check frozen E defaults and max_new_tokens per dataset
+    hs2_e = by_key[("hs2_concise", None, "pref_sdpo")]
+    assert hs2_e.protocol == "v4"
+    assert hs2_e.replay_mode == "historical_aligned"
+    assert hs2_e.teacher_support_weight == 0.5
+    assert hs2_e.task_kl_scope == "teacher_only"
+    assert hs2_e.max_new_tokens == 256
+    assert hs2_e.reuse_profile_from is None
+
+    summ_e = next(s for s in specs if s.dataset == "prelude_summ" and s.method == "pref_sdpo")
+    email_e = next(s for s in specs if s.dataset == "prelude_email" and s.method == "pref_sdpo")
+    assert summ_e.max_new_tokens == 256 and summ_e.max_rounds == 40
+    assert email_e.max_new_tokens == 384 and email_e.max_rounds == 50
+
+    # All 5 reuse methods must wire reuse_profile_from and depend on pref_sdpo
+    for m in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style", "mirror"):
+        s = by_key[("hs2_concise", None, m)]
+        assert s.reuse_profile_from == hs2_e.output_dir
+        assert s.needs == ("qwen2_7b/hs2_concise/-/pref_sdpo/seed_42",)
+
+    # Independent methods must NOT reuse pref_sdpo profile
+    for m in ("base", "online_dpo", "grasp_rtv", "pref_sdpo"):
+        s = by_key[("hs2_concise", None, m)]
+        assert s.reuse_profile_from is None
+        assert s.needs == ()
+
+
+def test_summarize_table1_separates_online_icl_from_zero_prompt_table(tmp_path):
+    import json
+    from pref_sdpo.summarize_table1 import summarize_directory
+
+    for m, score in (("pref_sdpo", 72.0), ("online_icl", 74.0)):
+        p = tmp_path / "hs2_concise" / m / "seed_42" / "eval_summary.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(
+                {
+                    "backbone": "qwen2_7b",
+                    "dataset": "hs2_concise",
+                    "method": m,
+                    "seed": 42,
+                    "metrics": {"armorm_if_100": score},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    out = tmp_path / "out"
+    payload = summarize_directory(tmp_path, out)
+    assert any(r["method"] == "online_icl" for r in payload["rows"])
+    assert "qwen2_7b::pref_sdpo_vs_online_icl::hs2_conc" in payload["significance_tests"]
+
+    tex = (out / "table1.tex").read_text(encoding="utf-8")
+    md = (out / "table1.md").read_text(encoding="utf-8")
+    assert "pref\\_sdpo" in tex
+    assert "online\\_icl" not in tex
+    assert "Privileged Self-Teacher Reference" in md
+    assert "`online_icl`" in md.split("Privileged Self-Teacher Reference", 1)[1]
+    assert "`online_icl`" not in md.split("Privileged Self-Teacher Reference", 1)[0]

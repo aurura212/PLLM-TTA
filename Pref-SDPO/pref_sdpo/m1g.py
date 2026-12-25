@@ -168,7 +168,7 @@ def audit_d0_eos(
 
     # Verify code-path fact directly on batched_ops.py
     batched_src = Path("Pref-SDPO/pref_sdpo/batched_ops.py").read_text(encoding="utf-8")
-    unconditional_eos = "include_eos=True" in batched_src and "is_truncated" not in batched_src
+    unconditional_eos = "include_eos=True" in batched_src and "resolve_include_eos" not in batched_src
 
     report = {
         "total_interactions": all_n,
@@ -179,7 +179,9 @@ def audit_d0_eos(
         "code_audit": {
             "batched_ops_unconditional_include_eos_true": unconditional_eos,
             "note": (
-                "batched_ops.py calls align_response(..., include_eos=True) unconditionally for both "
+                "batched_ops.py uses resolve_include_eos() so truncated rollouts are masked out from synthetic EOS."
+                if not unconditional_eos
+                else "batched_ops.py calls align_response(..., include_eos=True) unconditionally for both "
                 "student and teacher rollouts; any rollout truncated at 256 tokens receives a synthetic "
                 "<|im_end|> token in JSD/KL/CE training loss."
             ),

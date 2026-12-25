@@ -894,7 +894,15 @@ def _train(cfg, gpu_slot, t0, out_dir, ckpt_dir, train_items, chosen_user, is_pr
                 raise ValueError("SFT source mismatch")
             teacher_rollouts = source_row["teacher_rollouts"]
             confidence_weight = source_row["confidence_weight"]
-        elif (current_rubric.strip() or reused_schedule is not None) and cfg.method in ("pref_sdpo", "teacher_sft", "hyp_reflect", "grasp_rtv"):
+        elif (current_rubric.strip() or reused_schedule is not None) and cfg.method in (
+            "pref_sdpo",
+            "teacher_sft",
+            "teacher_only_jsd",
+            "gkd_style",
+            "hyp_reflect",
+            "grasp_rtv",
+            "mirror",
+        ):
             from pref_sdpo.lora import disable_lora
 
             generation_started = gpu_slot.phase_start()

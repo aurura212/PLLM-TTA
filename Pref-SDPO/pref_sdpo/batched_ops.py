@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 import torch
 
-from pref_sdpo.baselines import grasp_rtv_filter
+from pref_sdpo.baselines import build_mirror_teacher_user, grasp_rtv_filter
 from pref_sdpo.gpu_guard import require_gpu_guard
 from pref_sdpo.lora import disable_lora
 from pref_sdpo.losses import (
@@ -357,6 +357,81 @@ def _build_slot_spec(
             "tea_als": t_als,
         }
 
+    if method == "teacher_only_jsd":
+        if not tea_rollouts:
+            return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
+        t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
+        s_als = []
+        t_als = []
+        for txt in tea_rollouts:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(
+                    f"Student/teacher EOS tokenization mismatch on round={b_item.get('round')}"
+                )
+            s_als.append(s_al)
+            t_als.append(t_al)
+        return {
+            "active": True,
+            "kind": "teacher_only_jsd",
+            "confidence": float(confidence),
+            "weight_seed": int(weight_seed) + 1,
+            "pol_als": s_als,
+            "ref_als": s_als,
+            "tea_als": t_als,
+        }
+
+    if method == "gkd_style":
+        if not stu_rollouts:
+            return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
+        t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
+        s_als = []
+        t_als = []
+        for txt in stu_rollouts:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(
+                    f"Student/teacher EOS tokenization mismatch on round={b_item.get('round')}"
+                )
+            s_als.append(s_al)
+            t_als.append(t_al)
+        return {
+            "active": True,
+            "kind": "gkd_style",
+            "weight_seed": int(weight_seed),
+            "pol_als": s_als,
+            "ref_als": s_als,
+            "tea_als": t_als,
+        }
+
+    if method == "mirror":
+        ref_txt = str(b_item.get("pos_text") or "").strip() or (tea_rollouts[0] if tea_rollouts else "")
+        if not stu_rollouts or not ref_txt:
+            return {"active": False, "zero_keys": ("loss_distill", "loss_kl")}
+        t_prompt = build_mirror_teacher_user(q, ref_txt)
+        s_als = []
+        t_als = []
+        for txt in stu_rollouts[:1]:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(
+                    f"MIRROR tokenization mismatch on round={b_item.get('round')}"
+                )
+            s_als.append(s_al)
+            t_als.append(t_al)
+        return {
+            "active": True,
+            "kind": "mirror",
+            "weight_seed": int(weight_seed),
+            "pol_als": s_als,
+            "ref_als": [],
+            "tea_als": t_als,
+            "self_teacher": True,
+        }
+
     # pref_sdpo
     t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
     stu_s_als: list[dict[str, Any]] = []
@@ -443,11 +518,48 @@ def _compute_slot_loss_from_logits(
         l_kl = torch.stack(kl_terms).mean()
         return l_dist + beta_kl * l_kl, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
 
+    if kind == "teacher_only_jsd":
+        terms = [
+            distillation_jsd(
+                p, t, r, topk=topk, weighting=weighting, seed=spec["weight_seed"]
+            )
+            for p, t, r in zip(pol_logits, tea_logits, ref_logits)
+        ]
+        kl_terms = [topk_kl_anchor(p, r, topk=topk) for p, r in zip(pol_logits, ref_logits)]
+        l_dist = torch.stack(terms).mean()
+        l_kl = torch.stack(kl_terms).mean()
+        total = float(jsd_scale) * float(spec["confidence"]) * l_dist + beta_kl * l_kl
+        return total, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
+
+    if kind == "gkd_style":
+        terms = [
+            distillation_jsd(
+                p, t, r, topk=topk, weighting=weighting, seed=spec["weight_seed"]
+            )
+            for p, t, r in zip(pol_logits, tea_logits, ref_logits)
+        ]
+        kl_terms = [topk_kl_anchor(p, r, topk=topk) for p, r in zip(pol_logits, ref_logits)]
+        l_dist = torch.stack(terms).mean()
+        l_kl = torch.stack(kl_terms).mean()
+        total = float(jsd_scale) * l_dist + beta_kl * l_kl
+        return total, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
+
+    if kind == "mirror":
+        terms = [
+            distillation_jsd(
+                p, t, t, topk=topk, weighting="uniform", seed=spec["weight_seed"]
+            )
+            for p, t in zip(pol_logits, tea_logits)
+        ]
+        l_dist = torch.stack(terms).mean()
+        return l_dist, {"loss_distill": float(l_dist.item()), "loss_kl": 0.0}
+
     # pref_sdpo
     if task_kl_scope not in ("all", "teacher_only"):
         raise ValueError(f"Unsupported task_kl_scope={task_kl_scope!r}")
     n_stu = spec["stu_count"]
     w_tea = float(min(1.0, max(0.0, teacher_support_weight)))
+    skip_tea_jsd = n_stu > 0 and spec.get("tea_count", 0) > 0 and w_tea <= 0.0
     skip_stu_jsd = n_stu > 0 and spec.get("tea_count", 0) > 0 and w_tea >= 1.0
     stu_jsd: list[torch.Tensor] = []
     tea_jsd: list[torch.Tensor] = []
@@ -455,7 +567,7 @@ def _compute_slot_loss_from_logits(
     tea_kl: list[torch.Tensor] = []
     for pos, (p, t, r, s_al) in enumerate(zip(pol_logits, tea_logits, ref_logits, spec["pol_als"])):
         is_tea = pos >= n_stu
-        if is_tea or not skip_stu_jsd:
+        if not (skip_tea_jsd if is_tea else skip_stu_jsd):
             info = {"support": "teacher" if is_tea else "student"} if diagnostics is not None else None
             jsd = distillation_jsd(
                 p,
@@ -490,6 +602,10 @@ def _compute_slot_loss_from_logits(
     return total, {
         "loss_distill": float(l_sdpo.item()),
         "loss_kl": float(l_kl.item()),
+        "weighted_jsd_teacher": float(jsd_scale * spec["confidence"] * (w_tea if n_stu else 1) * torch.stack(tea_jsd).mean().item()) if tea_jsd else 0.0,
+        "weighted_jsd_student": float(jsd_scale * spec["confidence"] * (1 - w_tea if tea_jsd or skip_tea_jsd else 1) * torch.stack(stu_jsd).mean().item()) if stu_jsd else 0.0,
+        "weighted_kl_teacher": beta_kl * sum(x.item() for x in tea_kl) / len(kl_terms),
+        "weighted_kl_student": beta_kl * sum(x.item() for x in stu_kl) / len(kl_terms),
         "loss_jsd_teacher": float(torch.stack(tea_jsd).mean().item()) if tea_jsd else 0.0,
         "loss_jsd_student": float(torch.stack(stu_jsd).mean().item()) if stu_jsd else 0.0,
         "loss_kl_teacher": float(torch.stack(tea_kl).mean().item()) if tea_kl else 0.0,
@@ -523,6 +639,7 @@ def execute_batched_optimizer_step(
     attention_policy: str = "default",
     v4: bool = False,
     support=None,
+    historical_probe: bool = False,
     anchor_pool: Sequence[str] = (),
     anchor_cache: AnchorResponseCache | None = None,
     rng: random.Random | None = None,
@@ -547,7 +664,9 @@ def execute_batched_optimizer_step(
     for slot_idx, raw_item in enumerate(batch):
         b_item = raw_item
         guideline, confidence = current_rubric, confidence_weight
-        if support is not None:
+        if historical_probe:
+            guideline, confidence = b_item["active_rubric"], b_item["confidence_weight"]
+        elif support is not None:
             b_item, guideline, confidence = support.resolve(
                 b_item, sample_record, attempt, slot_idx, actual_steps + 1
             )
@@ -559,7 +678,7 @@ def execute_batched_optimizer_step(
             b_item,
             method=method,
             guideline=guideline,
-            confidence=confidence if method == "pref_sdpo" else 1.0,
+            confidence=confidence if method in ("pref_sdpo", "teacher_only_jsd") else 1.0,
             tokenizer=tokenizer,
             model_family=model_family,
             weight_seed=seed * 100000 + round_idx * 100 + attempt * 10 + slot_idx * 2,
@@ -580,15 +699,23 @@ def execute_batched_optimizer_step(
     anc_al: dict[str, Any] | None = None
     if beta_anc > 0 and anchor_pool and rng is not None:
         aq = rng.choice(anchor_pool)
+        if support is not None and getattr(support, "record_anchor", False):
+            from pref_sdpo.replay import fingerprint
+            stats["anchor_id"] = fingerprint(aq)
+            stats["response_tokens"] = [[len(al["response_ids"]) for al in item["pol_als"]] for item in specs]
         if anchor_cache is None:
             raise ValueError("anchor_cache is required when beta_anc > 0")
         if aq not in anchor_cache.responses:
             anchor_cache.warm_queries(model, tokenizer, [aq], device=device, batch_size=1)
         anc_al = anchor_cache.get_aligned(aq, tokenizer)
 
-    # Deduplicated frozen forward pass across ref + tea + anchor sequences
+    # Deduplicated frozen forward pass across ref + tea + anchor sequences.
+    # MIRROR uses a self-teacher (sg[pi_theta] with LoRA active, eval mode), so its
+    # teacher prompts run in a separate no-grad pass outside disable_lora.
     frozen_als: list[dict[str, Any]] = []
     frozen_key_to_idx: dict[tuple[int, ...], int] = {}
+    self_tea_als: list[dict[str, Any]] = []
+    self_tea_key_to_idx: dict[tuple[int, ...], int] = {}
 
     def _register_frozen(al: dict[str, Any]) -> int:
         key = tuple(al["full_ids"])
@@ -597,19 +724,43 @@ def execute_batched_optimizer_step(
             frozen_als.append(al)
         return frozen_key_to_idx[key]
 
+    def _register_self_tea(al: dict[str, Any]) -> int:
+        key = tuple(al["full_ids"])
+        if key not in self_tea_key_to_idx:
+            self_tea_key_to_idx[key] = len(self_tea_als)
+            self_tea_als.append(al)
+        return self_tea_key_to_idx[key]
+
     for spec in active_specs:
         spec["ref_indices"] = [_register_frozen(al) for al in spec["ref_als"]]
-        spec["tea_indices"] = [_register_frozen(al) for al in spec["tea_als"]]
+        if spec.get("self_teacher"):
+            spec["tea_indices"] = [_register_self_tea(al) for al in spec["tea_als"]]
+        else:
+            spec["tea_indices"] = [_register_frozen(al) for al in spec["tea_als"]]
     anc_frozen_idx = _register_frozen(anc_al) if anc_al is not None else None
 
     pad_id = get_pad_token_id(tokenizer)
     was_training = model.training
     model.eval()
     try:
-        with disable_lora(model):
-            frozen_logits = batched_forward_response_logits(
+        frozen_logits: list[torch.Tensor] = []
+        if frozen_als:
+            with disable_lora(model):
+                frozen_logits = batched_forward_response_logits(
+                    model,
+                    frozen_als,
+                    pad_id=pad_id,
+                    device=device,
+                    max_tokens_per_microbatch=max_tokens_per_microbatch,
+                    max_seqs_per_microbatch=max_seqs_per_microbatch,
+                    grad_enabled=False,
+                    attention_policy=attention_policy,
+                )
+        self_tea_logits: list[torch.Tensor] = []
+        if self_tea_als:
+            self_tea_logits = batched_forward_response_logits(
                 model,
-                frozen_als,
+                self_tea_als,
                 pad_id=pad_id,
                 device=device,
                 max_tokens_per_microbatch=max_tokens_per_microbatch,
@@ -684,7 +835,10 @@ def execute_batched_optimizer_step(
                 spec,
                 pol_logits_group[st:ed],
                 [frozen_logits[i] for i in spec["ref_indices"]],
-                [frozen_logits[i] for i in spec["tea_indices"]],
+                [
+                    (self_tea_logits[i] if spec.get("self_teacher") else frozen_logits[i])
+                    for i in spec["tea_indices"]
+                ],
                 topk=topk,
                 beta_kl=beta_kl,
                 beta_dpo=beta_dpo,

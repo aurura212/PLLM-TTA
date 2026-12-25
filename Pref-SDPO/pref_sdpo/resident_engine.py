@@ -188,6 +188,7 @@ class EngineConfig:
     flush_eval_every_n: int = 0
     resume: bool = True
     seed: int = 42
+    stop_after_round: int = 0
 
 
 @dataclass
@@ -251,6 +252,42 @@ class _SlotContext:
     round_obs_event: dict[str, Any] | None = None
     round_teacher_rollouts: list[str] = field(default_factory=list)
     round_rtv_passed: bool | None = None
+    # Dynamic student trajectory state (M1d: online_cached / online_fresh)
+    dynamic_mode: str = ""
+    student_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    student_gen_seq: int = 0
+    committed_gen_seq: int = 0
+    used_gen_ids: set[str] = field(default_factory=set)
+    dynamic_stats: dict[str, Any] = field(
+        default_factory=lambda: {
+            "student_gen_count": 0,
+            "student_gen_tokens": 0,
+            "student_gen_wall_sec": 0.0,
+            "train_step_wall_sec": 0.0,
+            "shared_gen_batches": 0,
+            "recomputed_rounds": 0,
+            "recomputed_gen_entries": 0,
+        }
+    )
+    committed_dynamic_stats: dict[str, Any] = field(
+        default_factory=lambda: {
+            "student_gen_count": 0,
+            "student_gen_tokens": 0,
+            "student_gen_wall_sec": 0.0,
+            "train_step_wall_sec": 0.0,
+            "shared_gen_batches": 0,
+            "recomputed_rounds": 0,
+            "recomputed_gen_entries": 0,
+        }
+    )
+    dynamic_attempt: int = 0
+    dynamic_sample_record: dict[str, Any] | None = None
+    dynamic_step_losses: list[float] = field(default_factory=list)
+    dynamic_batch: list[dict[str, Any]] | None = None
+    dynamic_pending_gens: list[dict[str, Any]] = field(default_factory=list)
+    dynamic_pending_usages: list[dict[str, Any]] = field(default_factory=list)
+    dynamic_pending_used_ids: set[str] = field(default_factory=set)
+    dynamic_round_started_at: float = 0.0
 
 
 def _is_unit_train_done(spec: UnitSpec) -> bool:
@@ -278,6 +315,14 @@ def _build_chat_prompt(tokenizer, model_family: str, system_prompt: str, user_pr
     )
 
 
+def _eos_id_set(eos_id: Any) -> set[int]:
+    if eos_id is None:
+        return set()
+    if isinstance(eos_id, (list, tuple, set)):
+        return {int(x) for x in eos_id}
+    return {int(eos_id)}
+
+
 def _batch_generate_prompts(
     model,
     tokenizer,
@@ -289,19 +334,22 @@ def _batch_generate_prompts(
     do_sample: bool = False,
     temperature: float = 0.7,
     top_p: float = 0.9,
-) -> tuple[list[str], list[int]]:
+    return_meta: bool = False,
+) -> tuple[list[str], list[int]] | tuple[list[str], list[int], list[dict[str, Any]]]:
     """Left-padded batched generation using currently active LoRA state."""
     require_gpu_guard(device, locked=True)
     if not prompts:
-        return [], []
+        return ([], [], []) if return_meta else ([], [])
     prev_side = getattr(tokenizer, "padding_side", "right")
     tokenizer.padding_side = "left"
     pad_id = get_pad_token_id(tokenizer)
     eos_id = getattr(tokenizer, "eos_token_id", None)
+    eos_set = _eos_id_set(eos_id)
     was_training = model.training
     model.eval()
     texts: list[str] = []
     leaks: list[int] = []
+    metas: list[dict[str, Any]] = []
     try:
         encoded = tokenizer(
             list(prompts),
@@ -331,20 +379,100 @@ def _batch_generate_prompts(
             out = model.generate(**gen_kwargs)
         for seq in out[:, p_width:]:
             toks = seq.tolist()
-            txt = tokenizer.decode(toks, skip_special_tokens=True).strip()
+            eos_pos = next((i for i, t in enumerate(toks) if int(t) in eos_set), None)
+            eos_hit = eos_pos is not None
+            eff_toks = toks[: eos_pos + 1] if eos_hit else toks
+            txt = tokenizer.decode(eff_toks, skip_special_tokens=True).strip()
             leak = 0
             if model_family == "qwen3":
                 try:
-                    assert_no_thinking_leak(txt, toks, tokenizer)
+                    assert_no_thinking_leak(txt, eff_toks, tokenizer)
                 except AssertionError:
                     leak = 1
             texts.append(txt)
             leaks.append(leak)
+            if return_meta:
+                metas.append(
+                    {
+                        "token_count": len(eff_toks),
+                        "eos_hit": bool(eos_hit),
+                        "raw_token_count": len(toks),
+                    }
+                )
     finally:
         tokenizer.padding_side = prev_side
         if was_training:
             model.train()
+    if return_meta:
+        return texts, leaks, metas
     return texts, leaks
+
+
+def _batched_gen_dynamic(
+    model,
+    tokenizer,
+    model_family: str,
+    requests: Sequence[tuple[str, dict[str, tuple[torch.nn.Parameter, torch.nn.Parameter]]]],
+    *,
+    max_new_tokens: int,
+    device: torch.device,
+    max_batch_seqs: int = 20,
+) -> tuple[list[str], list[int], list[dict[str, Any]]]:
+    """Length-sorted batched greedy generation across heterogeneous/repeated LoRA adapters."""
+    require_gpu_guard(device, locked=True)
+    if not requests:
+        return [], [], []
+    n = len(requests)
+    order = sorted(range(n), key=lambda i: len(requests[i][0]))
+    texts: list[str] = [""] * n
+    leaks: list[int] = [0] * n
+    metas: list[dict[str, Any]] = [{}] * n
+    step = max(1, int(max_batch_seqs))
+    for start in range(0, n, step):
+        chunk = order[start : start + step]
+        c_prompts = [requests[i][0] for i in chunk]
+        c_adapters = [requests[i][1] for i in chunk]
+        with batch_lora_adapters(model, c_adapters):
+            c_texts, c_leaks, c_metas = _batch_generate_prompts(
+                model,
+                tokenizer,
+                model_family,
+                c_prompts,
+                max_new_tokens=max_new_tokens,
+                device=device,
+                do_sample=False,
+                return_meta=True,
+            )
+        for idx_orig, txt, lk, mt in zip(chunk, c_texts, c_leaks, c_metas):
+            texts[idx_orig] = txt
+            leaks[idx_orig] = lk
+            metas[idx_orig] = mt
+    return texts, leaks, metas
+
+
+def _text_sha256(text: str) -> str:
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _count_uncommitted_rounds(path: Path, last_completed_round: int) -> tuple[int, int]:
+    """Return (unique_uncommitted_rounds, uncommitted_rows) beyond last_completed_round."""
+    if not path.is_file():
+        return 0, 0
+    rounds: set[int] = set()
+    rows = 0
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            r = int(rec.get("round", 0))
+            if r > last_completed_round:
+                rounds.add(r)
+                rows += 1
+    return len(rounds), rows
 
 
 def _init_fast_unit(spec: UnitSpec) -> dict[str, Any]:
@@ -498,12 +626,53 @@ def _open_slot_context(
     identity = fingerprint([scope, {k: v for k, v in asdict(spec).items() if k != "needs"}, train_items, exclude_qs])
 
     fixed = getattr(spec, "fixed_arm", "")
-    if fixed and not (v4 and spec.reuse_profile_from and spec.align_reused_profile
-                      and spec.offline_mock_sim and spec.replay_mode == "historical_aligned"
-                      and fixed in ("SFT", "Teacher", "Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL")
-                      and spec.method == ("teacher_sft" if fixed == "SFT" else "pref_sdpo")):
+    dynamic_mode = getattr(spec, "dynamic_student_mode", "")
+    progressive = fixed in ("StudentOnlyJSD", "FixedJSD", "ProgressiveJSD", "ReverseJSD")
+    if progressive:
+        from pref_sdpo.m1e import validate
+        validate(spec)
+    if dynamic_mode:
+        expected_arm = {"online_cached": "OnlineCached", "online_fresh": "OnlineFresh"}.get(dynamic_mode)
+        if (
+            expected_arm is None
+            or fixed != expected_arm
+            or not (
+                v4
+                and spec.reuse_profile_from
+                and spec.align_reused_profile
+                and spec.offline_mock_sim
+                and spec.replay_mode == "historical_aligned"
+                and spec.method == "pref_sdpo"
+                and float(spec.teacher_support_weight) == 0.5
+                and spec.task_kl_scope == "teacher_only"
+            )
+        ):
+            raise ValueError(f"Invalid dynamic student protocol: arm={fixed!r}, mode={dynamic_mode!r}")
+    if fixed and not (
+        v4
+        and spec.reuse_profile_from
+        and spec.align_reused_profile
+        and spec.offline_mock_sim
+        and spec.replay_mode == "historical_aligned"
+        and fixed
+        in (
+            "SFT",
+            "Teacher",
+            "Mixed",
+            "Mixed50",
+            "TeacherJSD_MixedKL",
+            "Mixed50JSD_TeacherKL",
+            "OnlineCached",
+            "OnlineFresh",
+            "StudentOnlyJSD", "FixedJSD", "ProgressiveJSD", "ReverseJSD",
+        )
+        and spec.method == ("teacher_sft" if fixed == "SFT" else "pref_sdpo")
+    ):
         raise ValueError("Invalid frozen supervision protocol")
-    reusing_profile = bool(fixed) or (bool(spec.reuse_profile_from) and spec.method in ("online_icl", "teacher_sft"))
+    reusing_profile = bool(fixed) or (
+        bool(spec.reuse_profile_from)
+        and spec.method in ("online_icl", "teacher_sft", "teacher_only_jsd", "gkd_style", "mirror")
+    )
     reused_dir: Path | None = None
     reused_rubric = ""
     reused_schedule: list[str] | None = None
@@ -516,7 +685,7 @@ def _open_slot_context(
             expected_seed=spec.seed,
             expected_user=chosen_user if is_prelude else None,
         )
-        if (fixed or spec.method == "teacher_sft") and spec.align_reused_profile:
+        if (fixed or spec.method in ("teacher_sft", "teacher_only_jsd", "gkd_style", "mirror")) and spec.align_reused_profile:
             if reused_rounds != len(train_items) and not (fixed and reused_rounds >= len(train_items)):
                 raise ValueError("Reused profile must cover Teacher-SFT rounds")
             reused_schedule = _load_roundwise_rubrics(reused_dir, reused_rounds, reused_rubric)
@@ -545,7 +714,7 @@ def _open_slot_context(
         param_dict = create_lora_parameter_dict(model)
         params = [p for pair in param_dict.values() for p in pair]
         optimizer = torch.optim.AdamW(params, lr=spec.lr, weight_decay=spec.weight_decay)
-        total_steps = max(1, len(train_items) * spec.steps_per_round)
+        total_steps = 150 if progressive else max(1, len(train_items) * spec.steps_per_round)
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer, lr_lambda=lambda s, ts=total_steps: _lr_multiplier(s, ts)
         )
@@ -602,6 +771,7 @@ def _open_slot_context(
         reused_schedule=reused_schedule,
         source_rows=source_rows,
         current_rubric=reused_rubric if reusing_profile else "",
+        dynamic_mode=dynamic_mode,
     )
 
     interactions_path = out_dir / "interactions.jsonl"
@@ -654,15 +824,75 @@ def _open_slot_context(
                 ctx.torch_rng = rng_payload["torch"]
             if rng_payload.get("cuda") is not None:
                 ctx.cuda_rng = rng_payload["cuda"]
+        if ctx.dynamic_mode:
+            saved_cache = state.get("student_cache") or {}
+            ctx.student_cache = {
+                str(k): v for k, v in saved_cache.items() if int(k) <= ctx.last_completed_round
+            }
+            if ctx.dynamic_mode == "online_cached":
+                missing_rounds = [
+                    r for r in range(1, ctx.last_completed_round + 1) if str(r) not in ctx.student_cache
+                ]
+                if missing_rounds:
+                    raise ValueError(f"Missing cached student rounds on resume: {missing_rounds}")
+            ctx.student_gen_seq = int(state.get("student_gen_seq", 0))
+            ctx.committed_gen_seq = ctx.student_gen_seq
+            ctx.used_gen_ids = set(state.get("used_gen_ids") or [])
+            saved_stats = dict(state.get("dynamic_stats") or {})
+            for k in ctx.dynamic_stats:
+                if k in saved_stats:
+                    ctx.dynamic_stats[k] = saved_stats[k]
+            ctx.committed_dynamic_stats = dict(ctx.dynamic_stats)
         _dedup_jsonl_up_to(interactions_path, ctx.last_completed_round)
         _dedup_jsonl_up_to(compile_history_path, ctx.last_completed_round)
     else:
         interactions_path.write_text("", encoding="utf-8")
         compile_history_path.write_text("", encoding="utf-8")
+        if ctx.dynamic_mode:
+            (out_dir / "student_generations.jsonl").write_text("", encoding="utf-8")
+            (out_dir / "student_usage.jsonl").write_text("", encoding="utf-8")
 
     if v4:
         for name in ("replay_audit", "teacher_support", "evidence_audit", "step_metrics", "semantic_audit", "trace"):
             truncate_records(out_dir / (name + ".jsonl"), ctx.last_completed_round)
+        if progressive:
+            for name in ("grad_probes", "supervision_audit"):
+                truncate_records(out_dir / (name + ".jsonl"), ctx.last_completed_round)
+        if ctx.dynamic_mode:
+            uncommitted_r, _ = _count_uncommitted_rounds(
+                out_dir / "step_metrics.jsonl", ctx.last_completed_round
+            )
+            _, uncommitted_g = _count_uncommitted_rounds(
+                out_dir / "student_generations.jsonl", ctx.last_completed_round
+            )
+            if uncommitted_r or uncommitted_g:
+                ctx.dynamic_stats["recomputed_rounds"] += uncommitted_r
+                ctx.dynamic_stats["recomputed_gen_entries"] += uncommitted_g
+                ctx.committed_dynamic_stats["recomputed_rounds"] += uncommitted_r
+                ctx.committed_dynamic_stats["recomputed_gen_entries"] += uncommitted_g
+            truncate_records(out_dir / "student_generations.jsonl", ctx.last_completed_round)
+            truncate_records(out_dir / "student_usage.jsonl", ctx.last_completed_round)
+            if resume_flag and resume_state_path.is_file():
+                # Rebuild committed used_gen_ids & seq strictly from truncated disk logs
+                used_disk: set[str] = set()
+                max_seq = ctx.student_gen_seq
+                usage_path = out_dir / "student_usage.jsonl"
+                if usage_path.is_file():
+                    with usage_path.open("r", encoding="utf-8") as fh:
+                        for line in fh:
+                            if line.strip():
+                                used_disk.add(json.loads(line)["gen_id"])
+                gens_path = out_dir / "student_generations.jsonl"
+                if gens_path.is_file():
+                    with gens_path.open("r", encoding="utf-8") as fh:
+                        for line in fh:
+                            if line.strip():
+                                gid = json.loads(line)["gen_id"]
+                                if "_g" in gid:
+                                    max_seq = max(max_seq, int(gid.rsplit("_g", 1)[1]))
+                ctx.used_gen_ids = used_disk
+                ctx.student_gen_seq = max_seq
+                ctx.committed_gen_seq = max_seq
         if spec.method in ("pref_sdpo", "teacher_sft"):
             def _refresh(query: str, rubric: str):
                 bind_lora_parameters(model, ctx.param_dict)
@@ -682,6 +912,8 @@ def _open_slot_context(
                 # identity above still includes the current source and input data.
                 scope[4] = spec.producer_digest
             ctx.support = ReplaySupport(out_dir, scope, spec.replay_mode, _refresh, ctx.reused_dir)
+            if progressive:
+                ctx.support.record_anchor = True
 
     _prepare_next_round(ctx)
     return ctx
@@ -720,20 +952,52 @@ def _prepare_next_round(ctx: _SlotContext) -> None:
     ctx.round_rtv_passed = None
 
     fixed = getattr(ctx.spec, "fixed_arm", "")
+    dynamic_mode = getattr(ctx.spec, "dynamic_student_mode", "")
     if fixed and not ctx.source_rows:
         raise ValueError("Missing fixed supervision")
-    if (fixed or ctx.spec.method == "teacher_sft") and ctx.reused_dir is not None:
+    if (fixed or ctx.spec.method in ("teacher_sft", "teacher_only_jsd", "gkd_style", "mirror")) and ctx.reused_dir is not None:
         if ctx.source_rows:
             src_row = ctx.source_rows[idx - 1]
             if src_row["query"] != query or src_row["teacher_rubric_hash"] != _rubric_hash(ctx.current_rubric):
                 raise ValueError("SFT source mismatch")
-            if fixed in ("Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL"):
-                ctx.round_student_rollouts = list(src_row["student_rollouts"])
-                if len(ctx.round_student_rollouts) != 1 or not ctx.round_student_rollouts[0].strip():
-                    raise ValueError("Missing fixed student trajectory")
             ctx.round_teacher_rollouts = list(src_row["teacher_rollouts"])
             ctx.confidence_weight = float(src_row["confidence_weight"])
-            ctx.phase = "need_update"
+            if dynamic_mode:
+                if not ctx.round_teacher_rollouts or not ctx.round_teacher_rollouts[0].strip():
+                    raise ValueError("Missing fixed teacher trajectory")
+                ctx.dynamic_attempt = 0
+                ctx.dynamic_step_losses = []
+                ctx.dynamic_batch = None
+                ctx.dynamic_pending_gens = []
+                ctx.dynamic_pending_usages = []
+                ctx.dynamic_pending_used_ids = set()
+                ctx.dynamic_round_started_at = time.monotonic()
+                if ctx.support is not None:
+                    ctx.support.pending = []
+                ctx.dynamic_sample_record = {
+                    "round": ctx.round_idx,
+                    "query": ctx.round_query,
+                    "student_rollouts": [],
+                    "teacher_rollouts": ctx.round_teacher_rollouts,
+                    "win_text": "",
+                    "lose_text": "",
+                    "pos_text": "",
+                    "neg_text": "",
+                    "label": None,
+                    "critique_comment": "",
+                    "edit_cost": 0.0,
+                    "active_rubric": ctx.current_rubric,
+                    "confidence_weight": ctx.confidence_weight,
+                    "active_rubric_hash": _rubric_hash(ctx.current_rubric),
+                    "teacher_rubric_hash": _rubric_hash(ctx.current_rubric),
+                }
+                ctx.phase = "need_dynamic_step"
+            else:
+                if getattr(ctx.spec, "schedule_id", "") or fixed in ("Mixed", "Mixed50", "TeacherJSD_MixedKL", "Mixed50JSD_TeacherKL"):
+                    ctx.round_student_rollouts = list(src_row["student_rollouts"])
+                    if len(ctx.round_student_rollouts) != 1 or not ctx.round_student_rollouts[0].strip():
+                        raise ValueError("Missing fixed student trajectory")
+                ctx.phase = "need_update"
         else:
             ctx.phase = "need_teacher"
     else:
@@ -789,6 +1053,13 @@ def _commit_slot_checkpoint(ctx: _SlotContext, device: torch.device) -> None:
         "memory": ctx.memory.to_dict(),
         "ckpt_path": str(ckpt_path),
     }
+    if ctx.dynamic_mode:
+        resume_payload["student_cache"] = {
+            str(k): v for k, v in ctx.student_cache.items() if int(k) <= idx
+        }
+        resume_payload["student_gen_seq"] = ctx.committed_gen_seq
+        resume_payload["used_gen_ids"] = sorted(ctx.used_gen_ids)
+        resume_payload["dynamic_stats"] = dict(ctx.committed_dynamic_stats)
     checkpoint.commit(ctx.ckpt_dir, resume_payload, files)
     ctx.last_saved_round = idx
 
@@ -836,6 +1107,9 @@ def _finalize_slot_summary(ctx: _SlotContext) -> dict[str, Any]:
             ("gradient_norm", "gradient_norm"),
         ):
             summary["mean_" + name] = sum(r[key] for r in updates) / max(1, ctx.actual_steps)
+    if ctx.dynamic_mode:
+        summary["dynamic_student_mode"] = ctx.dynamic_mode
+        summary["student_gen_stats"] = dict(ctx.committed_dynamic_stats)
     (ctx.out_dir / "train_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -892,7 +1166,16 @@ def _apply_api_result(ctx: _SlotContext, res: dict[str, Any]) -> None:
     else:
         ctx.round_feedback = str(res["critique"])
 
-    if ctx.spec.method in ("pref_sdpo", "online_icl", "teacher_sft", "hyp_reflect", "grasp_rtv"):
+    if ctx.spec.method in (
+        "pref_sdpo",
+        "online_icl",
+        "teacher_sft",
+        "teacher_only_jsd",
+        "gkd_style",
+        "hyp_reflect",
+        "grasp_rtv",
+        "mirror",
+    ):
         ctx.phase = "need_ingest"
     else:
         ctx.phase = "need_update"
@@ -1097,6 +1380,10 @@ def run_resident_queue(
                 weight_path, device=cfg.device, dtype=cfg.dtype
             )
             first_lora = trainable_units[0] if trainable_units else units[0]
+            if getattr(first_lora, "schedule_id", ""):
+                repro.seed(first_lora.seed)
+                torch.manual_seed(first_lora.seed)
+                torch.cuda.manual_seed_all(first_lora.seed)
             inject_lora(
                 model,
                 r=first_lora.lora_r,
@@ -1165,6 +1452,7 @@ def run_resident_queue(
 
         def _admit_slots() -> None:
             while len(active_slots) < max(1, int(cfg.num_slots)) and pending:
+                boundary()
                 admitted = False
                 for i, spec in enumerate(pending):
                     if set(spec.needs) - done_units:
@@ -1200,6 +1488,9 @@ def run_resident_queue(
 
         with ThreadPoolExecutor(max_workers=max(1, int(cfg.num_slots))) as api_pool:
             _admit_slots()
+            if any(getattr(u, "diagnostic_arm", "") for u in units):
+                from pref_sdpo.m1e import diagnose_slots
+                return diagnose_slots(active_slots, model, tokenizer, device)
             while active_slots or api_futures or pending:
                 boundary()
                 if max_wall_sec is not None and time.monotonic() - started_wall >= max_wall_sec:
@@ -1445,7 +1736,15 @@ def run_resident_queue(
                                         model_family=c.model_family,
                                     )
 
-                        if c.spec.method in ("pref_sdpo", "teacher_sft", "hyp_reflect", "grasp_rtv") and (
+                        if c.spec.method in (
+                            "pref_sdpo",
+                            "teacher_sft",
+                            "teacher_only_jsd",
+                            "gkd_style",
+                            "hyp_reflect",
+                            "grasp_rtv",
+                            "mirror",
+                        ) and (
                             c.current_rubric.strip() or c.reused_schedule is not None
                         ):
                             c.phase = "need_teacher"
@@ -1535,9 +1834,344 @@ def run_resident_queue(
                                         c.round_teacher_rollouts[0], c.current_rubric
                                     )
 
+                # 4b) Batched dynamic student generation + step-by-step update (M1d: OnlineCached / OnlineFresh)
+                dyn_slots = [c for c in active_slots if c.phase == "need_dynamic_step"]
+                if dyn_slots:
+                    # 1) Sample deterministic replay batches using each slot's training RNG BEFORE generation
+                    for c in dyn_slots:
+                        if c.dynamic_batch is None:
+                            hist = c.rng.sample(c.pool, min(c.spec.replay_k, len(c.pool))) if c.pool else []
+                            c.dynamic_batch = [c.dynamic_sample_record] + hist
+
+                    # 2) Collect all generation requests across all ready slots for this optimizer step
+                    gen_reqs: list[tuple[_SlotContext, str, int, int, int, str]] = []
+                    for c in dyn_slots:
+                        v = (c.round_idx - 1) * c.spec.steps_per_round + c.dynamic_attempt
+                        if v != c.actual_steps:
+                            raise RuntimeError(
+                                f"Model version mismatch in {c.spec.unit_id}: expected {v}, got {c.actual_steps}"
+                            )
+                        if c.dynamic_mode == "online_cached":
+                            if c.dynamic_attempt == 0:
+                                if str(c.round_idx) in c.student_cache:
+                                    raise RuntimeError(
+                                        f"Duplicate F cache entry for {c.spec.unit_id} round={c.round_idx}"
+                                    )
+                                prompt_s = _build_chat_prompt(
+                                    tokenizer, c.model_family, DEFAULT_SYSTEM_PROMPT, c.round_query
+                                )
+                                gen_reqs.append((c, "cache_current", c.round_idx, 0, v, prompt_s))
+                            for b_item in c.dynamic_batch:
+                                sr = int(b_item["round"])
+                                if sr != c.round_idx and str(sr) not in c.student_cache:
+                                    raise RuntimeError(
+                                        f"Missing F student cache for {c.spec.unit_id} source_round={sr}"
+                                    )
+                        else:
+                            for slot_i, b_item in enumerate(c.dynamic_batch):
+                                prompt_s = _build_chat_prompt(
+                                    tokenizer, c.model_family, DEFAULT_SYSTEM_PROMPT, b_item["query"]
+                                )
+                                gen_reqs.append((c, "fresh_item", int(b_item["round"]), slot_i, v, prompt_s))
+
+                    fresh_map: dict[tuple[str, int], dict[str, Any]] = {}
+                    if gen_reqs:
+                        gen_t0 = time.monotonic()
+                        g_texts, g_leaks, g_metas = _batched_gen_dynamic(
+                            model,
+                            tokenizer,
+                            model_family,
+                            [(r[5], r[0].param_dict) for r in gen_reqs],
+                            max_new_tokens=max(r[0].spec.max_new_tokens for r in gen_reqs),
+                            device=device,
+                            max_batch_seqs=20,
+                        )
+                        gen_dt = time.monotonic() - gen_t0
+                        per_req_dt = gen_dt / max(1, len(gen_reqs))
+                        seen_gen_slots: set[str] = set()
+                        for (c, kind, src_round, slot_i, v, _), txt, lk, mt in zip(
+                            gen_reqs, g_texts, g_leaks, g_metas
+                        ):
+                            if lk:
+                                c.think_leaks += lk
+                                raise ValueError(
+                                    f"Student thinking leak in {c.spec.unit_id} R{c.round_idx} a{c.dynamic_attempt}"
+                                )
+                            if not txt.strip():
+                                c.empty_count += 1
+                                raise ValueError(
+                                    f"Empty dynamic student response in {c.spec.unit_id} "
+                                    f"R{c.round_idx} a{c.dynamic_attempt} slot={slot_i}"
+                                )
+                            c.student_gen_seq += 1
+                            gid = f"{c.spec.fixed_arm}_{c.spec.dataset}_s{c.spec.seed}_g{c.student_gen_seq:05d}"
+                            rec = {
+                                "gen_id": gid,
+                                "unit_id": c.spec.unit_id,
+                                "round": c.round_idx,
+                                "attempt": c.dynamic_attempt,
+                                "source_round": src_round,
+                                "gen_version": v,
+                                "text": txt,
+                                "token_count": int(mt["token_count"]),
+                                "eos_hit": bool(mt["eos_hit"]),
+                                "response_hash": _text_sha256(txt),
+                            }
+                            c.dynamic_stats["student_gen_count"] += 1
+                            c.dynamic_stats["student_gen_tokens"] += int(mt["token_count"])
+                            c.dynamic_stats["student_gen_wall_sec"] += per_req_dt
+                            if c.spec.unit_id not in seen_gen_slots:
+                                seen_gen_slots.add(c.spec.unit_id)
+                                c.dynamic_stats["shared_gen_batches"] += 1
+                            c.dynamic_pending_gens.append(rec)
+                            if kind == "cache_current":
+                                c.student_cache[str(src_round)] = rec
+                            else:
+                                fresh_map[(c.spec.unit_id, slot_i)] = rec
+
+                    # 3) Run exactly one optimizer step per ready slot on temporary batch copies
+                    for c in list(dyn_slots):
+                        v = (c.round_idx - 1) * c.spec.steps_per_round + c.dynamic_attempt
+                        opt_step = v + 1
+                        step_batch: list[dict[str, Any]] = []
+                        for slot_i, raw_item in enumerate(c.dynamic_batch):
+                            src_round = int(raw_item["round"])
+                            if c.dynamic_mode == "online_cached":
+                                key_sr = str(src_round)
+                                if key_sr not in c.student_cache:
+                                    raise RuntimeError(
+                                        f"Missing F student cache for {c.spec.unit_id} source_round={src_round}"
+                                    )
+                                entry = c.student_cache[key_sr]
+                                expected_gen_v = c.spec.steps_per_round * (src_round - 1)
+                                if int(entry["gen_version"]) != expected_gen_v:
+                                    raise RuntimeError(
+                                        f"Invalid F gen_version for {c.spec.unit_id} "
+                                        f"source_round={src_round}: {entry['gen_version']} != {expected_gen_v}"
+                                    )
+                            else:
+                                entry = fresh_map[(c.spec.unit_id, slot_i)]
+                                if int(entry["gen_version"]) != v:
+                                    raise RuntimeError(
+                                        f"Stale G gen_version in {c.spec.unit_id}: "
+                                        f"{entry['gen_version']} != {v}"
+                                    )
+                            if c.dynamic_attempt == 0 and slot_i == 0:
+                                c.round_student_rollouts = [entry["text"]]
+                                c.round_primary_resp = entry["text"]
+                                c.dynamic_sample_record["student_rollouts"] = [entry["text"]]
+                            # Never mutate pool or sample_record; pass shallow copy with dynamic rollout
+                            step_batch.append(dict(raw_item, student_rollouts=[entry["text"]]))
+                            gid = entry["gen_id"]
+                            reused = (gid in c.used_gen_ids) or (gid in c.dynamic_pending_used_ids)
+                            if c.dynamic_mode == "online_fresh" and reused:
+                                raise RuntimeError(f"G reused gen_id {gid} in {c.spec.unit_id}")
+                            c.dynamic_pending_used_ids.add(gid)
+                            lag = v - int(entry["gen_version"])
+                            if c.dynamic_mode == "online_fresh" and lag != 0:
+                                raise RuntimeError(f"G policy lag {lag} != 0 in {c.spec.unit_id}")
+                            if c.dynamic_mode == "online_cached" and lag != (
+                                v - c.spec.steps_per_round * (src_round - 1)
+                            ):
+                                raise RuntimeError(f"F policy lag mismatch in {c.spec.unit_id}: {lag}")
+                            replay_key = (
+                                c.support.schedule[(c.round_idx, c.dynamic_attempt, slot_i)]["key"]
+                                if c.support and c.support.schedule
+                                else ""
+                            )
+                            c.dynamic_pending_usages.append(
+                                {
+                                    "round": c.round_idx,
+                                    "attempt": c.dynamic_attempt,
+                                    "slot": slot_i,
+                                    "source_round": src_round,
+                                    "optimizer_step": opt_step,
+                                    "replay_key": replay_key,
+                                    "gen_id": gid,
+                                    "gen_version": int(entry["gen_version"]),
+                                    "pre_update_version": v,
+                                    "response_hash": entry["response_hash"],
+                                    "reused": reused,
+                                    "policy_lag_steps": lag,
+                                    "token_count": int(entry["token_count"]),
+                                    "eos_hit": bool(entry["eos_hit"]),
+                                }
+                            )
+
+                        step_t0 = time.monotonic()
+                        params = bind_lora_parameters(model, c.param_dict)
+                        torch.set_rng_state(c.torch_rng)
+                        if c.cuda_rng is not None and device.type == "cuda" and torch.cuda.is_available():
+                            torch.cuda.set_rng_state(c.cuda_rng, device=device)
+                        if c.v4:
+                            repro.restore(c.repro_rng)
+                        model.train()
+                        c.optimizer.zero_grad(set_to_none=True)
+                        did_backward, batch_loss_val, step_stats, nan_delta = execute_batched_optimizer_step(
+                            model,
+                            tokenizer,
+                            c.model_family,
+                            sample_record=c.dynamic_sample_record,
+                            batch=step_batch,
+                            method=c.spec.method,
+                            current_rubric=c.current_rubric,
+                            confidence_weight=c.confidence_weight,
+                            device=device,
+                            seed=c.spec.seed,
+                            round_idx=c.round_idx,
+                            attempt=c.dynamic_attempt,
+                            actual_steps=c.actual_steps,
+                            effective_lr=c.optimizer.param_groups[0]["lr"],
+                            beta_kl=c.spec.beta_kl,
+                            beta_anc=c.spec.beta_anc,
+                            teacher_support_weight=c.spec.teacher_support_weight,
+                            jsd_scale=c.spec.jsd_scale,
+                            weighting=c.spec.weighting,
+                            attention_policy=c.spec.attention_policy,
+                            v4=c.v4,
+                            support=c.support,
+                            anchor_pool=c.anchor_pool,
+                            anchor_cache=anchor_cache,
+                            rng=c.rng,
+                            max_tokens_per_microbatch=int(cfg.max_tokens_per_microbatch),
+                            max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
+                            task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
+                        )
+                        c.nan_count += nan_delta
+                        if did_backward:
+                            step_stats["gradient_norm"] = float(
+                                torch.nn.utils.clip_grad_norm_(
+                                    params, c.spec.grad_clip, error_if_nonfinite=c.v4
+                                )
+                            )
+                            c.optimizer.step()
+                            c.scheduler.step()
+                            c.actual_steps += 1
+                            c.dynamic_step_losses.append(batch_loss_val)
+                        if c.v4:
+                            step_stats.update(updated=did_backward, optimizer_step=c.actual_steps)
+                            append_record(c.out_dir / "step_metrics.jsonl", step_stats)
+                        c.torch_rng = torch.get_rng_state()
+                        if device.type == "cuda" and torch.cuda.is_available():
+                            c.cuda_rng = torch.cuda.get_rng_state(device=device)
+                        if c.v4:
+                            c.repro_rng = repro.state()
+                        c.dynamic_stats["train_step_wall_sec"] += time.monotonic() - step_t0
+
+                        c.dynamic_batch = None
+                        c.dynamic_attempt += 1
+                        if c.dynamic_attempt < c.spec.steps_per_round:
+                            continue
+
+                        # Finalize completed dynamic round atomically
+                        sample_record = c.dynamic_sample_record
+                        sample_record["mean_step_loss"] = (
+                            sum(c.dynamic_step_losses) / len(c.dynamic_step_losses)
+                            if c.dynamic_step_losses
+                            else 0.0
+                        )
+                        c.pool.append(sample_record)
+                        c.last_completed_round = c.round_idx
+                        with (c.out_dir / "interactions.jsonl").open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
+                        with (c.out_dir / "replay_audit.jsonl").open("a", encoding="utf-8") as log:
+                            for row in (c.support.pending or []):
+                                print(json.dumps(row, allow_nan=False), file=log)
+                        c.support.pending = None
+                        with (c.out_dir / "student_generations.jsonl").open("a", encoding="utf-8") as fh:
+                            for row in c.dynamic_pending_gens:
+                                fh.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                        with (c.out_dir / "student_usage.jsonl").open("a", encoding="utf-8") as fh:
+                            for row in c.dynamic_pending_usages:
+                                fh.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                        c.used_gen_ids.update(c.dynamic_pending_used_ids)
+                        c.committed_gen_seq = c.student_gen_seq
+                        c.committed_dynamic_stats = dict(c.dynamic_stats)
+                        c.dynamic_pending_gens = []
+                        c.dynamic_pending_usages = []
+                        c.dynamic_pending_used_ids = set()
+                        print(
+                            f"[dynamic] {c.spec.unit_id} R{c.round_idx} steps={c.actual_steps} "
+                            f"gen={c.committed_dynamic_stats['student_gen_count']} "
+                            f"wall={time.monotonic() - c.dynamic_round_started_at:.3f}",
+                            flush=True,
+                        )
+                        pause = draining()
+                        finish = observation_complete()
+                        drill = (
+                            c.spec.pilot_drill_round > 0
+                            and c.round_idx == c.spec.pilot_drill_round
+                            and c.spec.offline_mock_sim
+                            and home()
+                        )
+                        saving = (
+                            finish
+                            or pause
+                            or drill
+                            or (cfg.stop_after_round > 0 and c.round_idx >= cfg.stop_after_round)
+                            or c.round_idx % c.spec.save_every == 0
+                            or c.round_idx == len(c.train_items)
+                        )
+                        if saving:
+                            _commit_slot_checkpoint(c, device)
+                            if drill:
+                                raise SystemExit(PAUSE)
+                            if pause or finish:
+                                for other in active_slots:
+                                    if other is not c and other.last_completed_round > other.last_saved_round:
+                                        _commit_slot_checkpoint(other, device)
+                                raise SystemExit(PAUSE if pause else 0)
+                            if cfg.stop_after_round > 0 and c.round_idx >= cfg.stop_after_round:
+                                active_slots.remove(c)
+                                continue
+
+                        _prepare_next_round(c)
+                        if c.phase == "done":
+                            summaries[c.spec.unit_id] = _finalize_slot_summary(c)
+                            done_units.add(c.spec.unit_id)
+                            eval_queue.append(c.spec)
+                            active_slots.remove(c)
+                            completed_since_eval += 1
+                            tag_ended = bool(
+                                c.spec.tag
+                                and not any(x.spec.tag == c.spec.tag for x in active_slots)
+                                and not any(x.tag == c.spec.tag for x in pending)
+                            )
+                            if tag_ended:
+                                _log_phase("end", c.spec.tag, c.spec.unit_id)
+                            if (
+                                cfg.eval_mode != "none"
+                                and eval_queue
+                                and (
+                                    (tag_ended and (cfg.flush_eval_on_tag_end or c.spec.tag in cfg.flush_eval_tags))
+                                    or (cfg.flush_eval_every_n > 0 and len(eval_queue) >= cfg.flush_eval_every_n)
+                                )
+                            ):
+                                _log_phase("eval_start", c.spec.tag or "eval_flush", c.spec.unit_id)
+                                _evaluate_resident_batch(
+                                    eval_queue,
+                                    model=model,
+                                    tokenizer=tokenizer,
+                                    model_family=model_family,
+                                    device=device,
+                                    eval_mode=cfg.eval_mode,
+                                    eval_batch_size=cfg.eval_batch_size,
+                                    rm_batch_size=cfg.rm_batch_size,
+                                    armorm_path=cfg.armorm_path,
+                                    shared_judge=shared_judge,
+                                )
+                                _log_phase("eval_end", c.spec.tag or "eval_flush", c.spec.unit_id)
+                                eval_queue.clear()
+                                completed_since_eval = 0
+                            _admit_slots()
+
                 # 5) Batched optimizer update for ready slots
                 upd_slots = [c for c in active_slots if c.phase == "need_update"]
                 for c in upd_slots:
+                    lam = None
+                    if getattr(c.spec, "schedule_id", ""):
+                        from pref_sdpo.m1e import student_weight
+                        lam = student_weight(c.spec, c.round_idx)
                     fixed_start = time.monotonic()
                     if getattr(c.spec, "fixed_arm", ""):
                         c.support.pending = []
@@ -1578,6 +2212,12 @@ def run_resident_queue(
                         for attempt in range(c.spec.steps_per_round):
                             hist = c.rng.sample(c.pool, min(c.spec.replay_k, len(c.pool))) if c.pool else []
                             batch = [sample_record] + hist
+                            if lam is not None and attempt == 0:
+                                from pref_sdpo.m1e import PROBES, probe
+                                if c.round_idx in PROBES:
+                                    metrics, gradients = probe(c, model, tokenizer, device, batch, params, c.round_idx)
+                                    del gradients
+                                    append_record(c.out_dir / "grad_probes.jsonl", dict(metrics, round=c.round_idx))
                             c.optimizer.zero_grad(set_to_none=True)
                             did_backward, batch_loss_val, step_stats, nan_delta = execute_batched_optimizer_step(
                                 model,
@@ -1596,7 +2236,7 @@ def run_resident_queue(
                                 effective_lr=c.optimizer.param_groups[0]["lr"],
                                 beta_kl=c.spec.beta_kl,
                                 beta_anc=c.spec.beta_anc,
-                                teacher_support_weight=c.spec.teacher_support_weight,
+                                teacher_support_weight=c.spec.teacher_support_weight if lam is None else 1 - lam,
                                 jsd_scale=c.spec.jsd_scale,
                                 weighting=c.spec.weighting,
                                 attention_policy=c.spec.attention_policy,
@@ -1609,6 +2249,10 @@ def run_resident_queue(
                                 max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
                                 task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
                             )
+                            if lam is not None:
+                                step_stats["lambda_r"] = lam
+                                from pref_sdpo.m1e import log_supervision
+                                log_supervision(c, batch, step_stats)
                             c.nan_count += nan_delta
                             if did_backward:
                                 step_stats["gradient_norm"] = float(
@@ -1651,7 +2295,8 @@ def run_resident_queue(
                         and c.spec.offline_mock_sim
                         and home()
                     )
-                    saving = finish or pause or drill or c.round_idx % c.spec.save_every == 0 or c.round_idx == len(c.train_items)
+                    stop_prefix = lam is not None and 0 < cfg.stop_after_round <= c.round_idx
+                    saving = finish or pause or drill or stop_prefix or c.round_idx % c.spec.save_every == 0 or c.round_idx == len(c.train_items)
                     if saving:
                         _commit_slot_checkpoint(c, device)
                         if drill:
@@ -1662,6 +2307,9 @@ def run_resident_queue(
                                     _commit_slot_checkpoint(other, device)
                             raise SystemExit(PAUSE if pause else 0)
 
+                    if stop_prefix:
+                        active_slots.remove(c)
+                        continue
                     _prepare_next_round(c)
                     if c.phase == "done":
                         summaries[c.spec.unit_id] = _finalize_slot_summary(c)
@@ -1736,7 +2384,10 @@ def run_resident_queue(
                     completed_since_eval = 0
 
                 # Wait only when zero slots have ready GPU work
-                has_gpu_ready = any(c.phase in ("need_student", "need_ingest", "need_teacher", "need_update") for c in active_slots)
+                has_gpu_ready = any(
+                    c.phase in ("need_student", "need_ingest", "need_teacher", "need_dynamic_step", "need_update")
+                    for c in active_slots
+                )
                 if not has_gpu_ready and api_futures:
                     with gpu_slot.simulator_wait():
                         wait(list(api_futures.keys()), timeout=1.0, return_when=FIRST_COMPLETED)

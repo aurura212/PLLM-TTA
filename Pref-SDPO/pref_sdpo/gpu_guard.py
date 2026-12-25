@@ -273,6 +273,9 @@ _EXEMPT_PROFILES = (
     "m0g_hs2_pilot",
     "m1b_fixed_qual",
     "m0g_prelude_pilot",
+    "qwen2_hs2_m1d_qual",
+    "qwen2_hs2_m1e_qual",
+    "qwen2_hs2_m1e_diag",
 )
 
 
@@ -339,12 +342,15 @@ def qualification_status(cfg):
         dict(cfg, profile="m0g_hs2_pilot"),
         dict(cfg, profile="m1b_fixed_qual"),
         dict(cfg, profile="m0g_prelude_pilot"),
+        dict(cfg, profile="qwen2_hs2_m1d_qual"),
+        dict(cfg, profile="qwen2_hs2_m1e_qual"),
     )
     identity_ok = (
         run.get("job_id") == job
         and run.get("qualification_for") == profile
         and run.get("source") == proof.get("source")
         and run.get("config") in allowed_pilot_cfgs
+        and (profile != "qwen2_hs2_m1e" or run["config"]["profile"] == "qwen2_hs2_m1e_qual")
         and proof.get("config") == cfg
     )
     source_ok = proof.get("source") == current
@@ -389,7 +395,7 @@ def preflight(cfg, *, strict=None):
         (os.getenv("PREF_GUARD_STRICT_QUAL") == "1") if strict is None else bool(strict)
     )
     if q["status"] not in ("exempt", "matched"):
-        if enforce:
+        if enforce or profile == "qwen2_hs2_m1e":
             if q["status"] == "missing":
                 raise FileNotFoundError(q["reason"])
             raise RuntimeError(q["reason"])
@@ -415,6 +421,11 @@ def validate_launch(profile, command):
     restricted = {
         "m1b_fixed_qual": ["pref_sdpo.m1b", "qualify"],
         "qwen2_hs2_fixed": ["pref_sdpo.m1b", "execute"],
+        "qwen2_hs2_m1d_qual": ["pref_sdpo.m1d", "qualify"],
+        "qwen2_hs2_m1e_qual": ["pref_sdpo.m1e", "qualify"],
+        "qwen2_hs2_m1e_diag": ["pref_sdpo.m1e", "diag-run"],
+        "qwen2_hs2_m1d": ["pref_sdpo.m1d", "execute"],
+        "qwen2_hs2_m1e": ["pref_sdpo.m1e", "execute"],
         "pilot": ["pref_sdpo.guard_pilot", "execute"],
         "m0fb": ["pref_sdpo.m0f", "execute", "B"],
         "m0fc": ["pref_sdpo.m0f", "execute", "C"],
@@ -539,6 +550,9 @@ def require_gpu_guard(device, *, locked=False, backbone=None, dataset=None):
             "m0g_hs2_pilot",
             "m1b_fixed_qual",
             "m0g_prelude_pilot",
+            "qwen2_hs2_m1d_qual",
+            "qwen2_hs2_m1e_qual",
+            "qwen2_hs2_m1e_diag",
         ):
             expected_prefix = "prelude_" if profile == "m0g_prelude_pilot" else "hs2_"
             if (
@@ -619,6 +633,8 @@ def supervise(cfg, cmd):
         "m0g_hs2_pilot": "qwen2_hs2",
         "m1b_fixed_qual": "qwen2_hs2_fixed",
         "m0g_prelude_pilot": "qwen2_prelude",
+        "qwen2_hs2_m1d_qual": "qwen2_hs2_m1d",
+        "qwen2_hs2_m1e_qual": "qwen2_hs2_m1e",
     }.get(cfg["profile"])
     manifest = dict(
         config=cfg,
@@ -689,7 +705,15 @@ def supervise(cfg, cmd):
                         flush=True,
                     )
                 if (
-                    cfg["profile"] in ("pilot", "m0g_hs2_pilot", "m0g_prelude_pilot", "m1b_fixed_qual")
+                    cfg["profile"]
+                    in (
+                        "pilot",
+                        "m0g_hs2_pilot",
+                        "m0g_prelude_pilot",
+                        "m1b_fixed_qual",
+                        "qwen2_hs2_m1d_qual",
+                        "qwen2_hs2_m1e_qual",
+                    )
                     and time.time() - policy.start >= 2940
                 ):
                     (folder / "end_observation").touch()

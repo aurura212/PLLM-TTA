@@ -26,20 +26,42 @@ ALL_METHODS = (
     "online_icl",
     "online_dpo",
     "teacher_sft",
+    "teacher_only_jsd",
+    "gkd_style",
     "hyp_reflect",
     "grasp_rtv",
+    "mirror",
     "pref_sdpo",
 )
 
-# Paper Table 1 excludes hyp_reflect (no official open-source code available)
+# Paper Table 1 excludes hyp_reflect (no official open-source code available).
+# MIRROR (https://github.com/rabbitrose/MIRROR.git) is included in Table 1.
 TABLE1_METHODS = (
     "base",
     "online_icl",
     "online_dpo",
     "teacher_sft",
+    "teacher_only_jsd",
+    "gkd_style",
     "grasp_rtv",
+    "mirror",
     "pref_sdpo",
 )
+
+# Official prompt wrapper from external/MIRROR/train/train_mirror.py
+MIRROR_REF_HEAD = "Here is a reference solution:\n"
+MIRROR_REF_HINT = (
+    "\nAfter understanding the reference solution, please try to "
+    "solve this problem using your own approach below:\n"
+)
+
+
+def build_mirror_teacher_user(query: str, reference_text: str) -> str:
+    """Construct MIRROR's reference-conditioned teacher user prompt (REF_MODE='full')."""
+    ref = str(reference_text or "").strip()
+    if not ref:
+        return query
+    return f"{query}{MIRROR_REF_HEAD}{ref}{MIRROR_REF_HINT}"
 
 MEMORY_PROMPT_METHODS = frozenset({"online_icl", "hyp_reflect"})
 
@@ -343,6 +365,86 @@ def compute_method_sample_loss(
         l_dist = torch.stack(terms).mean()
         l_kl = torch.stack(kl_terms).mean()
         return l_dist + beta_kl * l_kl, {"loss_distill": float(l_dist.item()), "loss_kl": float(l_kl.item())}
+
+    # Teacher-only JSD: Top-K JSD + task KL on teacher rollouts only (isolates student trajectory JSD)
+    if method == "teacher_only_jsd":
+        if not tea_rollouts:
+            return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
+        t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
+        tea_jsd = []
+        kl_terms = []
+        for txt in tea_rollouts:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(f"Student/teacher EOS tokenization mismatch on round={sample.get('round')}")
+            with disable_lora(model), torch.no_grad():
+                ref_l = _response_logits(model, s_al, device)
+                tea_l = _response_logits(model, t_al, device)
+            pol_l = policy(model, s_al, device)
+            tea_jsd.append(
+                distillation_jsd(
+                    pol_l, tea_l, ref_l, topk=topk, weighting=weighting, seed=weight_seed + 1
+                )
+            )
+            kl_terms.append(topk_kl_anchor(pol_l, ref_l, topk=topk))
+        l_sdpo = torch.stack(tea_jsd).mean()
+        l_kl = torch.stack(kl_terms).mean()
+        total = float(jsd_scale) * float(confidence_weight) * l_sdpo + beta_kl * l_kl
+        return total, {"loss_distill": float(l_sdpo.item()), "loss_kl": float(l_kl.item())}
+
+    # GKD-style: on-policy student-trajectory JSD (no teacher rollout JSD, no confidence gating)
+    if method == "gkd_style":
+        if not stu_rollouts:
+            return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
+        t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")
+        stu_jsd = []
+        kl_terms = []
+        for txt in stu_rollouts:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(f"Student/teacher EOS tokenization mismatch on round={sample.get('round')}")
+            with disable_lora(model), torch.no_grad():
+                ref_l = _response_logits(model, s_al, device)
+                tea_l = _response_logits(model, t_al, device)
+            pol_l = policy(model, s_al, device)
+            stu_jsd.append(
+                distillation_jsd(
+                    pol_l, tea_l, ref_l, topk=topk, weighting=weighting, seed=weight_seed
+                )
+            )
+            kl_terms.append(topk_kl_anchor(pol_l, ref_l, topk=topk))
+        l_sdpo = torch.stack(stu_jsd).mean()
+        l_kl = torch.stack(kl_terms).mean()
+        total = float(jsd_scale) * l_sdpo + beta_kl * l_kl
+        return total, {"loss_distill": float(l_sdpo.item()), "loss_kl": float(l_kl.item())}
+
+    # MIRROR (rabbitrose/MIRROR): self-teacher sg[pi_theta(.|c_T)] with reference solution,
+    # pure generalized JSD (beta=0.5) on student rollout, no SFT, no confidence gate, no task KL.
+    if method == "mirror":
+        ref_txt = str(sample.get("pos_text") or "").strip() or (tea_rollouts[0] if tea_rollouts else "")
+        if not stu_rollouts or not ref_txt:
+            return zero, {"loss_distill": 0.0, "loss_kl": 0.0}
+        t_prompt = build_mirror_teacher_user(q, ref_txt)
+        was_training = model.training
+        terms = []
+        for txt in stu_rollouts[:1]:
+            s_al = align_response(tokenizer, model_family, q, txt, include_eos=True)
+            t_al = align_response(tokenizer, model_family, t_prompt, txt, include_eos=True)
+            if s_al["response_ids"] != t_al["response_ids"]:
+                raise AssertionError(f"MIRROR tokenization mismatch on round={sample.get('round')}")
+            model.eval()
+            try:
+                with torch.no_grad():
+                    tea_l = _response_logits(model, t_al, device)
+            finally:
+                if was_training:
+                    model.train()
+            pol_l = policy(model, s_al, device)
+            terms.append(distillation_jsd(pol_l, tea_l, tea_l, topk=topk, weighting="uniform", seed=weight_seed))
+        l_dist = torch.stack(terms).mean()
+        return l_dist, {"loss_distill": float(l_dist.item()), "loss_kl": 0.0}
 
     # Ours (Pref-SDPO): Mixed-support Top-K Mixture JSD + confidence gate + KL anchor
     t_prompt = teacher_user(q, guideline=guideline, mode="guideline_induced")

@@ -46,6 +46,11 @@ def submit_job(
         raise ValueError("Invalid CPU allocation")
     if not (Path.cwd() / "Pref-SDPO/pref_sdpo").is_dir():
         raise RuntimeError("Run from PLLM-TTA")
+    limits = {"qwen2_hs2_m1e_diag": 1800, "qwen2_hs2_m1e_qual": 3600, "qwen2_hs2_m1e": 28800}
+    if profile in limits:
+        seconds = sum(int(n) * k for n, k in zip(walltime.split(":"), (3600, 60, 1)))
+        if api or seconds > limits[profile]:
+            raise ValueError("M1e requires offline execution within budget")
     assert_compliant()
     validate_launch(profile, command)
     cfg = config(profile)
@@ -60,6 +65,7 @@ def submit_job(
         "m0g_hs2_pilot",
         "m1b_fixed_qual",
         "m0g_prelude_pilot",
+        "qwen2_hs2_m1d_qual",
     ) and (
         api
         or sum(int(n) * k for n, k in zip(walltime.split(":"), (3600, 60, 1))) > (2700 if profile == "m0e" else 3600)
@@ -147,6 +153,11 @@ def submit_job(
         options.extend(
             [f"--dependency=afterok:{dependency}", "--kill-on-invalid-dep=yes"]
         )
+    exclude = os.getenv("PREF_SUBMIT_EXCLUDE", "").strip()
+    if exclude:
+        if not re.fullmatch(r"[A-Za-z0-9_.\[\],-]+", exclude):
+            raise ValueError("Invalid PREF_SUBMIT_EXCLUDE nodelist")
+        options.append(f"--exclude={exclude}")
     return _submit(options, "bash -c " + shlex.quote("\n".join(setup)))
 
 

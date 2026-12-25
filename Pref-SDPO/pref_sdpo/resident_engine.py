@@ -23,6 +23,8 @@ from pref_sdpo import guard_checkpoint as checkpoint
 from pref_sdpo import repro, semantics
 from pref_sdpo.baselines import (
     ALL_METHODS,
+    MIRROR_REVISION_SYSTEM_PROMPT,
+    MIRROR_REVISION_USER_TEMPLATE,
     PAPER_TABLE1_METHODS,
     TABLE1_METHODS,
     grasp_rtv_filter,
@@ -32,7 +34,7 @@ from pref_sdpo.baselines import (
     uses_memory_prompt,
 )
 from pref_sdpo.batched_ops import AnchorResponseCache, execute_batched_optimizer_step
-from pref_sdpo.compiler import DistillabilityCompiler, REVISION_SYSTEM_PROMPT, REVISION_USER_TEMPLATE
+from pref_sdpo.compiler import DistillabilityCompiler
 from pref_sdpo.datasets import (
     HELPSTEER2_DATASETS,
     PRELUDE_DATASETS,
@@ -124,7 +126,7 @@ class UnitSpec:
     max_rounds: int = 50
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
     save_every: int = 10
-    extra_save_rounds: tuple[int, ...] = (5,)
+    extra_save_rounds: tuple[int, ...] = (5, 25)
     memory_backend: str = DEFAULT_MEMORY_BACKEND
     offline_mock_sim: bool = False
     sim_model: str = "offline_mock"
@@ -214,6 +216,7 @@ class _SlotContext:
     optimizer: torch.optim.Optimizer | None
     scheduler: torch.optim.lr_scheduler.LambdaLR | None
     rng: random.Random
+    anchor_rng: random.Random
     torch_rng: torch.Tensor
     cuda_rng: torch.Tensor | None
     repro_rng: Any
@@ -770,6 +773,7 @@ def _open_slot_context(
         optimizer=optimizer,
         scheduler=scheduler,
         rng=rng,
+        anchor_rng=rng if fixed else random.Random(int(spec.seed) + 10007),
         torch_rng=torch.get_rng_state(),
         cuda_rng=torch.cuda.get_rng_state(device=device) if (device.type == "cuda" and torch.cuda.is_available()) else None,
         repro_rng=repro.state(),
@@ -821,6 +825,8 @@ def _open_slot_context(
                 ctx.actual_steps = scheduler.last_epoch
         if state.get("python_rng_state"):
             ctx.rng.setstate(_decode_py_rng_state(state["python_rng_state"]))
+        if state.get("anchor_rng_state") and ctx.anchor_rng is not ctx.rng:
+            ctx.anchor_rng.setstate(_decode_py_rng_state(state["anchor_rng_state"]))
         rng_pt = saved / "rng_state.pt"
         if rng_pt.is_file():
             rng_payload = torch.load(rng_pt, map_location="cpu", weights_only=False)
@@ -1070,6 +1076,7 @@ def _commit_slot_checkpoint(ctx: _SlotContext, device: torch.device) -> None:
         "empty_count": ctx.empty_count,
         "think_leaks": ctx.think_leaks,
         "python_rng_state": _encode_py_rng_state(ctx.rng.getstate()),
+        "anchor_rng_state": _encode_py_rng_state(ctx.anchor_rng.getstate()),
         "memory": ctx.memory.to_dict(),
         "ckpt_path": str(ckpt_path),
     }
@@ -1793,14 +1800,14 @@ def run_resident_queue(
                     t_prompts: list[str] = []
                     for c in tea_slots:
                         if c.spec.method == "mirror" and c.reused_dir is None:
-                            rev_user = REVISION_USER_TEMPLATE.format(
+                            rev_user = MIRROR_REVISION_USER_TEMPLATE.format(
                                 query=c.round_query[:400],
                                 response=c.round_primary_resp[:800],
                                 feedback=c.round_feedback[:300],
                             )
                             t_prompts.append(
                                 _build_chat_prompt(
-                                    tokenizer, c.model_family, REVISION_SYSTEM_PROMPT, rev_user
+                                    tokenizer, c.model_family, MIRROR_REVISION_SYSTEM_PROMPT, rev_user
                                 )
                             )
                         else:
@@ -2095,6 +2102,7 @@ def run_resident_queue(
                             anchor_pool=c.anchor_pool,
                             anchor_cache=anchor_cache,
                             rng=c.rng,
+                            anchor_rng=c.anchor_rng,
                             max_tokens_per_microbatch=int(cfg.max_tokens_per_microbatch),
                             max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
                             task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),
@@ -2313,6 +2321,7 @@ def run_resident_queue(
                                 anchor_pool=c.anchor_pool,
                                 anchor_cache=anchor_cache,
                                 rng=c.rng,
+                                anchor_rng=c.anchor_rng,
                                 max_tokens_per_microbatch=mb_tok_limit,
                                 max_seqs_per_microbatch=cfg.max_seqs_per_microbatch,
                                 task_kl_scope=getattr(c.spec, "task_kl_scope", "all"),

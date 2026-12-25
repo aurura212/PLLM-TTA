@@ -12,12 +12,12 @@
 
 | RQ | 核心科学问题 | 对应核心实验 | 正文落位 |
 |---|---|---|---|
-| **RQ1** | 能否从持续模拟交互（显式批评 & 隐式编辑）中有效学习用户偏好？ | 主实验（5 组零提示 × 3 基座，含 `JSR`）+ 在线学习曲线 | **Table 1** + **Fig. 2** |
-| **RQ2** | 学到的是否是**特定用户**的偏好（而非通用好回答风格）？ | **用户特异性 4×4 交叉评测热力图 + 相反偏好反事实对照**（`formal_concise` vs `formal_verbose`） | **Fig. 3** *(新增核心)* |
-| **RQ3** | 显式偏好记忆能否有效内化到零提示参数中？参数与文本记忆如何互补？ | **`Base / Online-ICL / Pref-SDPO / Pref-SDPO + Profile / Oracle-ICL`** 2×2 显式 vs 参数化对照与双缺口归因 | **Table 3** *(升级优先)* |
-| **RQ4** | 为什么需要“记忆闭环编译 + 混合轨迹解耦蒸馏”双支柱？ | 支柱一/二核心消融（含师生 $\Delta_T, \Delta_S$ 传导）+ **4 类固定前缀 KL 机理矩阵** | **Table 2** + **Fig. 5** |
-| **RQ5** | 能否快速响应非平稳偏好转向并保持通用能力无明显退化？ | 非平稳局部转向（加密监测 `R40..R45..R80` + `InternalizationLag`）+ `GSM8K` / `TruthfulQA-RM` 通用审计 | **Fig. 4** + **Table 4** |
-| **RQ6** | 相比显式记忆推理，参数化零提示部署的实际工程收益与回本点是什么？ | 200 题 `TTFT / 延迟 / 吞吐`、`merge_lora_fp32` 保真、单用户存储与 **盈亏平衡点 $N_{\text{break-even}}$** | **Table 4** |
+| **RQ1** | 能否从持续模拟交互（显式批评 & 隐式编辑）中有效学习用户偏好？ | 主实验（5 组零提示 × 3 基座，含 `JSR`）+ 在线学习曲线 | **Table 1** + **Fig. 3** |
+| **RQ2** | 学到的是否是**特定用户**的偏好（而非通用好回答风格）？ | **用户特异性 4×4 交叉评测热力图（含相对 Base 增益 $G_{i,j}$ 与 SFT/MIRROR 对照）+ 相反偏好反事实** | **Fig. 2** *(核心亮点)* |
+| **RQ3** | 显式偏好记忆能否有效内化到零提示参数中？参数与文本记忆如何互补？ | **`Base / Online-ICL / Pref-SDPO / Pref-SDPO + Profile / Oracle-ICL`** 紧凑转置 2×2 表 + 交互效应 $\Delta_{\text{interaction}}$ | **Table 3** |
+| **RQ4** | 为什么需要“记忆闭环编译 + 混合轨迹解耦蒸馏”双支柱？ | 双支柱核心消融（Table 2a 记忆编译含独立在线固定置信桥接、Table 2b 参数内化）+ **4 类固定前缀 KL 机理矩阵** | **Table 2** + **Fig. 4** |
+| **RQ5** | 能否快速响应非平稳偏好转向并保持通用能力无明显退化？ | 非平稳局部转向（锁定 $A_t \ge 0.80$ 连续两点阈值 + `InternalizationLag` + 实测 `False Shift Rate`）+ `GSM8K` / `TruthfulQA-RM` 审计 | **Fig. 3** + **Table 4** |
+| **RQ6** | 相比显式记忆推理，参数化零提示部署的实际工程收益与回本点是什么？ | 每基座独立 200 题统一效率基准（真实 `max_new_tokens=1` TTFT / 延迟 / 吞吐）+ `merge_lora_fp32` + **$N_{\text{break-even}}$** | **Table 4** |
 
 ---
 
@@ -105,19 +105,20 @@
 
 ---
 
-## 第四部分：最终论文图表蓝图（4 表 5 图正文 + 附录）
+## 第四部分：最终论文图表蓝图（4 表 4 图紧凑正文 + 附录）
 
-| 位置 | 图表编号 | 内容与回答的 RQ |
+正文严格对齐 Method 章节顺序（先支柱一记忆编译，再支柱二参数内化；先主结果与消融，再 §5 深度分析），避免编号倒挂并压缩篇幅至 **4 表 4 图**（含框架图）：
+
+| 章节 | 编号 | 内容与回答的 RQ |
 |---|---|---|
-| 正文 §3 | **Fig. 1** | `Pref-SDPO (E)` 完整框架图（RQ4） |
-| 正文 §4.2 | **Table 1** | 主结果表：3 基座（2 家族）× 双数据集 × 5 组零提示方法（15 行，7 指标含 `2D JSR`）（RQ1） |
-| 正文 §4.3 | **Table 3** *(或 Table 1b)* | 显式 vs 参数化 2×2 对照：`Base / Online-ICL / Pref-SDPO / Pref-SDPO+Profile / Oracle-ICL` + 双缺口归因（RQ3） |
-| 正文 §4.4 | **Table 2** | 双支柱核心消融：(a) 蒸馏侧 7 组；(b) 记忆编译侧核心 4 组（师生双指标 $\Delta_T, \Delta_S$）（RQ4） |
-| 正文 §5.1 | **Fig. 2** | 在线学习曲线与样本效率（`R0/R5/R10..R50` + `PRELUDE` 独立在线累计编辑成本）（RQ1） |
-| 正文 §5.2 | **Fig. 3** | **用户特异性 4×4 交叉评测热力图 + `formal_concise` vs `formal_verbose` 反事实对比**（RQ2） |
-| 正文 §5.3 | **Fig. 4** | 非平稳局部偏好转向（`R40..R45..R80` 三线轨迹与 `InternalizationLag`）（RQ5） |
-| 正文 §5.4 | **Table 4** | 通用能力保持（`GSM8K`, `TruthfulQA-RM`, `Quality`）+ 部署效率与盈亏平衡 $N_{\text{break-even}}$（RQ5, RQ6） |
-| 正文 §5.5 | **Fig. 5** | 4 类固定前缀 KL 内化矩阵 + 梯度/因子机理（RQ4） |
+| §3 Method | **Fig. 1** | `Pref-SDPO (E)` 完整框架图（RQ4） |
+| §4.2 Main Results | **Table 1** | 主结果表：3 基座（2 家族）× 双数据集 × 5 组零提示方法（15 行，7 指标含 `2D JSR`；问题级 447 题聚类 / PRELUDE 两级分层 Bootstrap + 固定 Table 1 族 Holm 校正）（RQ1） |
+| §4.3 Ablation Study | **Table 2** | 双支柱核心消融：**Table 2a 记忆与闭环编译**（5 组端到端在线含独立 `Full+Fixed Conf` 桥接，师生双指标 $\Delta_T, \Delta_S$）；**Table 2b 参数内化**（7 组 0-API，独立 `anchor_rng` 消除回放偏移）（RQ4） |
+| §5.1 Preference Internalization | **Table 3** | 显式 vs 参数化紧凑转置 2×2 表：`Base / Online-ICL / Pref-SDPO / Pref-SDPO+Profile / Oracle-ICL` + 交互效应 $\Delta_{\text{interaction}}$ 与双缺口归因（RQ3） |
+| §5.2 User-Specific Personalization | **Fig. 2** | **用户特异性 4×4 相对 Base 增益热力图 $G_{i,j}$（含 SFT/MIRROR Specificity 对照）+ `formal_concise` vs `formal_verbose` 反事实对比**（RQ2） |
+| §5.3 Online Adaptation Dynamics | **Fig. 3** | **多子图合图**：(a) 静态在线学习曲线（`R0/R5/R10..R50` + `PRELUDE` 真实在线累计成本）；(b) 非平稳局部偏好转向（`R40..R45..R80` 三线轨迹、$A_t \ge 0.80$ 判定与 `InternalizationLag`）（RQ1, RQ5） |
+| §5.4 Dual-Trajectory Mechanism | **Fig. 4** | 4 类固定前缀 KL 内化矩阵 + `High-Disagreement Tokens` 抽样核验与梯度/因子机理（谨慎区分相关性与因果）（RQ4） |
+| §5.5 Capability & Efficiency | **Table 4** | 通用能力保持（`GSM8K`, `TruthfulQA-RM`, `Quality`）+ 每基座独立 200 题统一效率基准（真实 `max_new_tokens=1` TTFT / 吞吐 / 存储）与盈亏平衡 $N_{\text{break-even}}$（RQ5, RQ6） |
 | 附录 | **Table A1–A6** | `Online-DPO` 单基座对照；M1a/M1d/M1e 简化归档；$\lambda_S$ 5 点敏感性与散度/EOS 掩码；三维探针留一与冻结窗；`256/512` 预算；噪声/稀疏鲁棒性（含 `w/o Conf`）与 LoRA/Replay 敏感性；人工双盲详细协议与定性/失败案例 |
 
 ---

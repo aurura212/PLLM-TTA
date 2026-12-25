@@ -718,6 +718,7 @@ def execute_batched_optimizer_step(
     anchor_pool: Sequence[str] = (),
     anchor_cache: AnchorResponseCache | None = None,
     rng: random.Random | None = None,
+    anchor_rng: random.Random | None = None,
     max_tokens_per_microbatch: int = 4096,
     max_seqs_per_microbatch: int = 16,
     task_kl_scope: str = "all",
@@ -774,8 +775,9 @@ def execute_batched_optimizer_step(
 
     # Prepare Anchor KL alignment before frozen pass so reference logits run together in one batch
     anc_al: dict[str, Any] | None = None
-    if beta_anc > 0 and anchor_pool and rng is not None:
-        aq = rng.choice(anchor_pool)
+    eff_anchor_rng = anchor_rng if anchor_rng is not None else rng
+    if beta_anc > 0 and anchor_pool and eff_anchor_rng is not None:
+        aq = eff_anchor_rng.choice(anchor_pool)
         if support is not None and getattr(support, "record_anchor", False):
             from pref_sdpo.replay import fingerprint
             stats["anchor_id"] = fingerprint(aq)

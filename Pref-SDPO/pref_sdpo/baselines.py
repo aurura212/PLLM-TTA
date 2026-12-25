@@ -65,6 +65,25 @@ MIRROR_REF_HINT = (
     "solve this problem using your own approach below:\n"
 )
 
+# Neutral critique-to-reference revision prompt for independent online MIRROR on HelpSteer2
+# (deliberately avoids any fixed brevity/conciseness bias across creative/verbose/concise streams).
+MIRROR_REVISION_SYSTEM_PROMPT = (
+    "You revise an assistant draft strictly according to a user's feedback while preserving "
+    "task correctness and factual consistency."
+)
+MIRROR_REVISION_USER_TEMPLATE = """Revise the response according to the user's feedback while preserving task correctness and factual consistency.
+
+[Question]
+{query}
+
+[Original Response]
+{response}
+
+[User Feedback]
+{feedback}
+
+Output ONLY the revised response:"""
+
 
 def build_mirror_teacher_user(query: str, reference_text: str) -> str:
     """Construct MIRROR's reference-conditioned teacher user prompt (REF_MODE='full')."""

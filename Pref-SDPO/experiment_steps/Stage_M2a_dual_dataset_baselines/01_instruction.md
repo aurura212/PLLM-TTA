@@ -40,7 +40,8 @@ online_protocol:
   progressive_training: false           # M1e 否决
   additional_dynamic_resampling: false  # M1d 否决；直接缓存交互期学生回答供回放复用
   natural_eos_mask: true                # resolve_include_eos() 全组统一生效
-  extra_save_rounds: [5]                # 除每 10 轮外额外保存 R5 断点供 E2 冷启动曲线
+  extra_save_rounds: [5, 25]            # 除每 10 轮外额外保存 R5/R25 断点供 E2 曲线与 PRELUDE 阶段对比
+  independent_anchor_rng: true          # Anchor 采样使用独立 anchor_rng，避免 w/o Anchor 偏移回放序列
 optimization_and_deployment:
   lora_targets: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
   lora_r: 8
@@ -67,7 +68,7 @@ optimization_and_deployment:
 | 零训练下界 | `base` | **Table 1** | 无训练 | 冻结基座零样本生成（同时充当 R0 起点） |
 | 受控监督模仿 | `teacher_sft`† | **Table 1** | 复用 `E` 教师示范 | 给定相同编译教师，验证直接 CE SFT 是否足够（隔离软分布蒸馏增益） |
 | 记忆驱动 SOTA | `grasp_rtv` | **Table 1** | **独立在线交互** | 开环总结记忆 + 本地冻结裁判 RTV 过滤 + 自身学生轨迹 Forward-KL + Anchor KL |
-| 自蒸馏 SOTA | `mirror` | **Table 1** | **独立在线交互** | 适配在线任务的官方 `MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + **自身策略在线学生轨迹**纯 JSD（`PRELUDE` 用真实编辑 `pos_text` 作参考解；`HS2` 用本地冻结基座按当轮批评修订生成参考解；如实标注为适配在线任务版）+ 统一外层 Anchor KL |
+| 自蒸馏 SOTA | `mirror` | **Table 1** | **独立在线交互** | 适配在线任务的官方 `MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + **自身策略在线学生轨迹**纯 JSD（`PRELUDE` 用真实编辑 `pos_text` 作参考解；`HS2` 用本地冻结基座经**中性无偏 `MIRROR_REVISION_USER_TEMPLATE`** 按批评修订生成参考解；如实标注为适配在线任务版）+ 统一外层 Anchor KL |
 | **本文方法** | **`pref_sdpo` (`E`)** | **Table 1** | **独立在线交互** | `Evidence-Backed Dual-Store` + 闭环三维可教性编译 + `50/50` 混合 JSD + `Teacher-only` KL + Anchor KL + `Confidence` + `merge_lora_fp32` |
 | 特权显式参照 | `online_icl` | **Table 3 (2×2)** | 复用 `E` 终态档案 | 0 训练推理带 $P_u^*$（$\pi_0(\cdot \mid x, P_u^*)$） |
 | 混合互补参照 | `pref_sdpo_plus_profile` | **Table 3 (2×2)** | 复用 `E` 权重 + 档案 | 0 新训练：在 `E` 合并权重推理时同时注入 $P_u^*$（$\pi_u(\cdot \mid x, P_u^*)$），检验参数与文本记忆互补性 |
@@ -83,7 +84,7 @@ optimization_and_deployment:
 | 流 / 用户 | `hs2_creative`, `hs2_concise`, `hs2_creative_concise`, `hs2_formal_concise`（4 流） | `prelude_summ`（5 用户）+ `prelude_email`（4 用户）= **9 用户** |
 | 在线训练轮数 | 每流每 seed **50 轮**（从 8,669 题训练池独立抽样） | `summ`：**40 轮/用户**；`email`：**50 轮/用户**（从每用户固定测试集外的 110/100 篇中按 seed 随机抽样与打乱） |
 | 正式留出测试集 | `helpsteer2_val_queries.json`（**固定 447 题**，0 重叠） | **固定留出测试集（`test_seed=0` 预先切分）**：`summ` 40 篇/用户（200 题）、`email` 50 份/用户（200 题），**3 seeds 共享完全一致的测试集** |
-| 随机种子与统计检验 | `seed ∈ {42, 123, 456}`，汇报 `Mean ± Std`、逐 seed 差值、**问题级聚类配对 Bootstrap（$N=447$）+ Holm 校正** | `seed ∈ {42, 123, 456}`，汇报 `Mean ± Std`、逐 seed 差值、**用户-文档层级配对 Bootstrap + Holm 校正**及逐用户明细 |
+| 随机种子与统计检验 | `seed ∈ {42, 123, 456}`，汇报 `Mean ± Std`、逐 seed 差值、**447 题聚类配对 Bootstrap（同题先聚合 2 流×3 seed，严禁 894 展开）+ 固定 Table 1 族 Holm 校正** | `seed ∈ {42, 123, 456}`，汇报 `Mean ± Std`、逐 seed 差值、**用户→文档两级分层配对 Bootstrap + 逐用户文档 CI + 固定 Table 1 族 Holm 校正** |
 | 预先锁定主指标 | 复合流双主指标：**`2D ArmoRM IF` + `2D JSR (DeepSeek)`**；单维报 `Crea.` / `Conc.`；`Quality` 进 Table 2a/4 | 首要指标：**留出归一化 Levenshtein `Edit Cost` ($\downarrow$)**；辅报独立裁判 `Pref. Acc` ($\uparrow$) |
 | 长度预算与隔离目录 | 主训练与主评测 **`256`**；0 重训经 `--eval_tag budget_512` 写入独立子目录 `eval_512/` 补 `512` 对照 | **`prelude_summ`: `256`**；**`prelude_email`: `384`** |
 | M0g 并发槽位 | **`--num_slots 8`** | **`--num_slots 6`** |
@@ -95,10 +96,10 @@ optimization_and_deployment:
 ### 3.3 独立输出根目录与下游复用契约
 - **独立根目录**：`PLLM-TTA/outputs/pref_sdpo_main/m2_main/{backbone}/{dataset}/{method}/seed_{s}/`（`PRELUDE` 下分 `users/{user_id}/`；不动旧 `outputs/pref_sdpo_main/qwen2_7b/`）。
 - **必须保留的产物**（零重训直供下游 Stage A1 与 Stage A2）：
-  1. **中间断点**（`R5, R10, R20, R30, R40, R50`）：直供 E2 冷启动与全周期学习曲线；
+  1. **中间断点**（`R5, R10, R20, R25, R30, R40, R50`）：直供 E2 冷启动与 PRELUDE 阶段性留出集曲线；
   2. **终态 LoRA 权重**：直供 Table 3（`Pref-SDPO + Profile`）、E1（`GSM8K` / `TruthfulQA-RM`）、E4（4 类固定前缀 KL）、E8（4×4 用户交叉评测热力图）；
-  3. **Wave 1 `Pref-SDPO (E)` 完整交互与回放审计（`interactions.jsonl`, `compile_history.jsonl`, `replay_audit.jsonl`）**：直供 `Teacher-SFT`† 与 `Stage A1` Table 2a（0 额外模拟用户 API）；
-  4. **200 题 `--bench_latency`（含 `TTFT / ms/q / tok/s`）与独立在线方法真实 `PRELUDE` 编辑日志**：直供 Table 4 盈亏平衡分析与 E2 在线累计编辑成本曲线。
+  3. **Wave 1 `Pref-SDPO (E)` 完整交互与回放审计（`interactions.jsonl`, `compile_history.jsonl`, `replay_audit.jsonl`）**：直供 `Teacher-SFT`† 与 `Stage A1` Table 2b（0 额外模拟用户 API）；
+  4. **独立统一效率基准日志（每基座 1 次 200 题对比 `Base / Merged / Unmerged / Online-ICL`，真实 `max_new_tokens=1` TTFT + 完整生成，避免逐单元重复测速）与独立在线方法真实 `PRELUDE` 编辑日志**。
 
 ---
 
@@ -143,11 +144,12 @@ optimization_and_deployment:
 2. **Wave 2 — 受控教师模仿对照（`teacher_sft`†，0 训练 API）+ 可选附录 `online_dpo`**
    - `teacher_sft`†：`HelpSteer2`（12 单元，约 `1.5–2.0 h`）+ `PRELUDE`（27 单元，约 `3.0–4.0 h`），`build_unit_specs()` 自动绑定 `reuse_profile_from` 到同根目录 `pref_sdpo`；
    - 附录 `online_dpo`（单独批次，39 单元，约 `7–9 h`）。
-3. **Wave 3 — 统一留出评测、Table 3 推理、`512` 独立目录对照、200 题测速与 CPU 裁判**
-   - `HelpSteer2` 447 题主测（`256`）+ `--eval_tag budget_512 --max_new_tokens 512` 对照 + Table 3 推理（`base`, `online_icl`, `pref_sdpo + profile`）+ `ArmoRM` + `--bench_latency --latency_samples 200`（约 `3.5–4.5 h`）；
-   - `PRELUDE` 固定留出集生成（`summ=256`, `email=384`）+ Table 3 推理 + `--bench_latency --latency_samples 200`（约 `2.0–3.0 h`）；
-   - **CPU 异步评分（0 GPU）**：`PRELUDE` Edit Cost & DeepSeek `Pref. Acc` + `HelpSteer2` 447 题 DeepSeek Pointwise（`2D JSR` & `Quality`）；
-   - 最后执行汇总（默认导出 5 组 15 行 Table 1 及问题级/分层聚类配对 Bootstrap + Holm 校正）：
+3. **Wave 3 — 统一留出评测、Table 3 推理、`512` 独立目录对照、独立效率基准与 CPU 裁判合入**
+   - `HelpSteer2` 447 题主测（`256`）+ `--eval_tag budget_512 --max_new_tokens 512` 对照 + Table 3 推理（`base`, `online_icl`, `pref_sdpo --with_profile --eval_tag with_profile`）+ `ArmoRM`（约 `3.0–4.0 h`）；
+   - `PRELUDE` 固定留出集生成（`summ=256`, `email=384`）+ Table 3 推理（约 `1.8–2.5 h`）；
+   - **独立效率基准任务（每基座仅跑 1 次，约 `~0.5 h`）**：固定 200 条代表请求对比 `Base / Merged LoRA / Unmerged LoRA / Online-ICL`，真实测 `max_new_tokens=1` TTFT 与完整生成吞吐量，其余主表方法直接复用正常评测日志 token 统计；
+   - **CPU 异步评分与逐题合入（0 GPU）**：`PRELUDE` Edit Cost & DeepSeek `Pref. Acc` + `HelpSteer2` 447 题 DeepSeek Pointwise，随后调用 `python -B -m pref_sdpo.eval_main --run_dir <dir> --merge_pointwise <pointwise.jsonl>` 将逐题 `jsr_ge4 / quality` 写入 `eval_item_scores.jsonl` 与 `eval_summary.json`；
+   - 最后执行汇总（严格按 447 题聚类 / PRELUDE 两级分层 Bootstrap + 固定 Table 1 族 Holm 校正，缺少逐题分时禁止输出显著性）：
      ```bash
      python -B -m pref_sdpo.summarize_table1 \
        --root_dir outputs/pref_sdpo_main/m2_main \
@@ -161,6 +163,9 @@ optimization_and_deployment:
 > **正式测试集防泄漏铁律**：本节所有阶段放行与止损门禁**仅检验工程完整性、数值健康度与数据卫生**，**严禁根据正式留出测试集的偏好分数高低来筛选方法、修改超参或中途停跑其他基线**。
 
 1. **离线合规与 P0 回归门禁**：`pref_sdpo.gpu_compliance` 0 违规；全量 `pytest Pref-SDPO/tests` 全绿（覆盖 PRELUDE 固定测试集、独立在线 `MIRROR`、`R5` 断点、`--eval_tag` 隔离、200 题 TTFT/吞吐量测速及问题级聚类 Bootstrap）。
-2. **训练完整性硬门禁**：全部参数单元精确完成既定轮数与优化步（`HelpSteer2` 50 轮 / 150 步；`prelude_summ` 40 轮 / 120 步；`prelude_email` 50 轮 / 150 步），`nan_count == 0`、`empty_response_count == 0`、`think_leak_count == 0`；`teacher_sft`† 严格 `external_api_calls == 0`；`R5` 与每 10 轮断点及终态 LoRA 权重 100% 落盘且 SHA-256 校验通过。
+2. **训练完整性硬门禁（尊重过滤型方法算法语义）**：
+   - **在线交互轮数严格一致**：`HelpSteer2` 精确 `50` 轮、`prelude_summ` 精确 `40` 轮、`prelude_email` 精确 `50` 轮；每轮最大优化预算统一 `3` 步；
+   - **实际优化步数与过滤审计**：`pref_sdpo`、`teacher_sft`、`mirror` 按既定监督完成全部有效步；对带显式过滤机制的 **`grasp_rtv`**，如实统计实际优化步数与 RTV 过滤率，跳过优化必须有可审计记录（如 `rtv_passed=False` 或冷启动无准则），**绝不将合法过滤判为失败**；
+   - **数值与健康红线**：全方法严格 `nan_count == 0`、`empty_response_count == 0`、`think_leak_count == 0`、**禁止任何因数值异常导致的跳步**；`teacher_sft`† 严格 `external_api_calls == 0`；`R5`、`R25`、每 10 轮断点及终态 LoRA 权重 100% 落盘且 SHA-256 校验通过。
 3. **评测完整性硬门禁**：`HelpSteer2` 447 题主测与 `eval_512/` 对照互不覆盖且 100% 落盘；`PRELUDE` 3 seeds 共享同一固定测试集且 `complete_users == True`；`hs2_concise` 全方法 EOS 停止率 `≥ 0.10`；`table1.tex` 精确包含 5 组零提示方法与 7 个结果列（含 `2D JSR`）。
 4. **工程异常止损**：任何单作业触发 Guard 暂停（退出码 `75`）、出现非零 NaN / 空回复、或连续 API 异常率超 `5%` 时立即停止后续波次，在 `02_log.md` 定位根因并经人工确认后再恢复，严禁自动续投。

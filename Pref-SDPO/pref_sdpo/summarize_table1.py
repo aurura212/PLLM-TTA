@@ -1,4 +1,4 @@
-"""Aggregate PRELUDE multi-user summaries and 3-seed results, compute clustered paired Bootstrap + Holm correction, and export Table 1."""
+"""Aggregate PRELUDE multi-user summaries and 3-seed results, compute clustered / two-stage paired Bootstrap + Holm correction, and export Table 1."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ _PRELUDE_EXPECTED_USERS = {
     "prelude_summ": 5,
     "prelude_email": 4,
 }
+
+# Pre-specified Table 1 Holm-Bonferroni comparison family (fixed so appendix/ablation methods never alter Table 1 p_holm).
+HOLM_TABLE1_BASELINES = ("teacher_sft", "grasp_rtv", "mirror")
 
 
 def paired_bootstrap_ci(
@@ -68,6 +71,72 @@ def clustered_paired_bootstrap_ci(
     }
 
 
+def prelude_two_stage_bootstrap_ci(
+    user_doc_diffs: dict[str, list[float]],
+    *,
+    num_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """True two-stage cluster bootstrap (user-level resampling -> within-user document resampling) + per-user doc CIs."""
+    users = sorted(u for u, ds in user_doc_diffs.items() if ds)
+    n_users = len(users)
+    if n_users == 0:
+        return {
+            "mean_diff": None,
+            "ci_95": None,
+            "p_value": None,
+            "n_users": 0,
+            "n_units": 0,
+            "significant": None,
+            "per_user": {},
+        }
+    user_means = [sum(user_doc_diffs[u]) / len(user_doc_diffs[u]) for u in users]
+    macro_mean = sum(user_means) / n_users
+    total_docs = sum(len(user_doc_diffs[u]) for u in users)
+
+    per_user: dict[str, Any] = {}
+    for idx, u in enumerate(users):
+        per_user[u] = clustered_paired_bootstrap_ci(user_doc_diffs[u], num_boot=num_boot, seed=seed + idx + 1)
+
+    if n_users < 2:
+        only_ci = per_user[users[0]]
+        return {
+            "mean_diff": round(macro_mean, 4),
+            "ci_95": only_ci["ci_95"],
+            "p_value": only_ci["p_value"],
+            "n_users": n_users,
+            "n_units": total_docs,
+            "significant": only_ci["significant"],
+            "per_user": per_user,
+        }
+
+    rng = random.Random(seed)
+    boots: list[float] = []
+    for _ in range(num_boot):
+        sampled_users = [rng.choice(users) for _ in range(n_users)]
+        u_vals: list[float] = []
+        for u in sampled_users:
+            docs = user_doc_diffs[u]
+            m = len(docs)
+            u_vals.append(sum(rng.choice(docs) for _ in range(m)) / m)
+        boots.append(sum(u_vals) / n_users)
+    boots.sort()
+    lo = boots[int(0.025 * num_boot)]
+    hi = boots[int(0.975 * num_boot)]
+    pos = sum(1 for b in boots if b >= 0.0)
+    neg = sum(1 for b in boots if b <= 0.0)
+    p_val = min(1.0, 2.0 * min(pos, neg) / float(num_boot))
+    return {
+        "mean_diff": round(macro_mean, 4),
+        "ci_95": [round(lo, 4), round(hi, 4)],
+        "p_value": round(p_val, 6),
+        "n_users": n_users,
+        "n_units": total_docs,
+        "significant": bool((lo > 0.0) or (hi < 0.0)),
+        "per_user": per_user,
+    }
+
+
 def apply_holm_bonferroni(p_values: dict[str, float | None]) -> dict[str, float | None]:
     """Apply Holm-Bonferroni step-down family-wise error correction."""
     valid = [(k, float(v)) for k, v in p_values.items() if v is not None]
@@ -117,7 +186,7 @@ def _load_item_scores(eval_dir: Path) -> dict[str, dict[str, float]]:
             qid = str(row.get("id") or "")
             key = f"{uid}::{qid}" if uid else qid
             vals: dict[str, float] = {}
-            for k in ("armorm_if_100", "edit_cost", "pref_acc", "jsr_ge4", "quality"):
+            for k in ("armorm_if_100", "edit_cost", "pref_acc", "jsr_ge4", "jsr_4_3", "quality"):
                 if k in row and row[k] is not None:
                     vals[k] = float(row[k])
             if key and vals:
@@ -187,7 +256,6 @@ def aggregate_prelude_users(root: Path) -> list[Path]:
                 if lvals:
                     latency_agg[lk] = round(sum(lvals) / len(lvals), 2)
 
-        # Merge per-user item scores for user-document stratified paired Bootstrap
         merged_items: list[dict[str, Any]] = []
         for u_dir, it in entries:
             u_scores = _load_item_scores(u_dir)
@@ -224,32 +292,85 @@ def aggregate_prelude_users(root: Path) -> list[Path]:
     return written
 
 
-def _clustered_diff_test(
-    item_maps_a: dict[int, dict[str, dict[str, float]]],
-    item_maps_b: dict[int, dict[str, dict[str, float]]],
+def _hs2_question_clustered_test(
+    cell_items: dict[tuple[str, str, str], dict[int, dict[str, dict[str, float]]]],
+    bb: str,
+    method_a: str,
+    method_b: str,
+    ds_tuple: tuple[str, ...],
     field: str,
     *,
-    level_name: str,
     num_boot: int = 2000,
     seed: int = 42,
 ) -> dict[str, Any] | None:
-    """Compute clustered paired bootstrap over unit IDs (averaging diffs across common seeds per unit)."""
-    common_seeds = sorted(set(item_maps_a) & set(item_maps_b))
+    """Cluster paired differences strictly by unique question ID across all common (seed, stream) pairs."""
+    seed_sets = [
+        set(cell_items.get((bb, method_a, ds), {})) & set(cell_items.get((bb, method_b, ds), {}))
+        for ds in ds_tuple
+    ]
+    common_seeds = sorted(set.intersection(*seed_sets)) if seed_sets else []
     if not common_seeds:
         return None
-    per_unit_diffs: dict[str, list[float]] = {}
+    per_question_diffs: dict[str, list[float]] = {}
     for s in common_seeds:
-        ma = item_maps_a[s]
-        mb = item_maps_b[s]
-        for uid in sorted(set(ma) & set(mb)):
-            if field in ma[uid] and field in mb[uid]:
-                per_unit_diffs.setdefault(uid, []).append(ma[uid][field] - mb[uid][field])
-    if len(per_unit_diffs) < 2:
+        for ds in ds_tuple:
+            ma = cell_items[(bb, method_a, ds)][s]
+            mb = cell_items[(bb, method_b, ds)][s]
+            for qid in sorted(set(ma) & set(mb)):
+                if field in ma[qid] and field in mb[qid]:
+                    per_question_diffs.setdefault(qid, []).append(ma[qid][field] - mb[qid][field])
+    if len(per_question_diffs) < 2:
         return None
-    avg_diffs = [sum(vs) / len(vs) for _, vs in sorted(per_unit_diffs.items())]
+    avg_diffs = [sum(vs) / len(vs) for _, vs in sorted(per_question_diffs.items())]
     res = clustered_paired_bootstrap_ci(avg_diffs, num_boot=num_boot, seed=seed)
     res["seeds"] = [int(s) for s in common_seeds]
-    res["level"] = level_name
+    res["level"] = "question_clustered"
+    return res
+
+
+def _prelude_stratified_test(
+    cell_items: dict[tuple[str, str, str], dict[int, dict[str, dict[str, float]]]],
+    bb: str,
+    method_a: str,
+    method_b: str,
+    ds_tuple: tuple[str, ...],
+    field: str,
+    *,
+    num_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any] | None:
+    """Two-stage bootstrap (user -> document) with per-document diffs averaged across common seeds."""
+    seed_sets = [
+        set(cell_items.get((bb, method_a, ds), {})) & set(cell_items.get((bb, method_b, ds), {}))
+        for ds in ds_tuple
+    ]
+    common_seeds = sorted(set.intersection(*seed_sets)) if seed_sets else []
+    if not common_seeds:
+        return None
+    # Group by (dataset:user_id, doc_id) so Summ and Email users stay distinct
+    by_user_doc: dict[str, dict[str, list[float]]] = {}
+    for s in common_seeds:
+        for ds in ds_tuple:
+            ma = cell_items[(bb, method_a, ds)][s]
+            mb = cell_items[(bb, method_b, ds)][s]
+            for key in sorted(set(ma) & set(mb)):
+                if field in ma[key] and field in mb[key]:
+                    if "::" in key:
+                        u_name, doc_id = key.split("::", 1)
+                    else:
+                        u_name, doc_id = "default", key
+                    u_key = f"{ds}:{u_name}" if len(ds_tuple) > 1 else u_name
+                    by_user_doc.setdefault(u_key, {}).setdefault(doc_id, []).append(ma[key][field] - mb[key][field])
+    user_doc_diffs = {
+        u: [sum(vs) / len(vs) for _, vs in sorted(docs.items())]
+        for u, docs in sorted(by_user_doc.items())
+        if docs
+    }
+    if not user_doc_diffs or sum(len(v) for v in user_doc_diffs.values()) < 2:
+        return None
+    res = prelude_two_stage_bootstrap_ci(user_doc_diffs, num_boot=num_boot, seed=seed)
+    res["seeds"] = [int(s) for s in common_seeds]
+    res["level"] = "user_doc_two_stage"
     return res
 
 
@@ -336,7 +457,6 @@ def summarize_directory(
             else:
                 conf_map = {}
 
-            # 2D JSR (from independent judge metrics when available)
             fc_jsr = _collect_map("hs2_formal_concise", "jsr_ge4")
             cc_jsr = _collect_map("hs2_creative_concise", "jsr_ge4")
             common_jsr_seeds = sorted(set(fc_jsr) & set(cc_jsr))
@@ -355,7 +475,6 @@ def summarize_directory(
             conf_vals = _ordered_vals(conf_map)
             jsr_vals = _ordered_vals(jsr_map)
 
-            # Latency / tokens if present
             tok_vals: list[float] = []
             ms_vals: list[float] = []
             ttft_vals: list[float] = []
@@ -408,74 +527,73 @@ def summarize_directory(
             }
             rows_out.append(row)
 
-    # Clustered paired bootstrap checks (question-level for HS2, user-doc stratified for PRELUDE)
-    # with Holm-Bonferroni family-wise correction across compared baselines per (backbone, metric).
+    # Strict item-level clustered / two-stage paired Bootstrap (NO 3-seed fallback significance).
+    # Holm-Bonferroni correction is restricted strictly to the fixed Table 1 comparison family.
     sig_tests: dict[str, Any] = {}
     compare_baselines = (
-        "online_icl",
+        "teacher_sft",
         "grasp_rtv",
         "mirror",
+        "online_icl",
         "teacher_only_jsd",
         "gkd_style",
-        "teacher_sft",
         "online_dpo",
     )
     metric_item_specs: dict[str, tuple[tuple[str, ...], str, str]] = {
-        "hs2_crea": (("hs2_creative",), "armorm_if_100", "question_clustered"),
-        "hs2_conc": (("hs2_concise",), "armorm_if_100", "question_clustered"),
-        "hs2_2d_conf": (("hs2_formal_concise", "hs2_creative_concise"), "armorm_if_100", "question_clustered"),
-        "hs2_2d_jsr": (("hs2_formal_concise", "hs2_creative_concise"), "jsr_ge4", "question_clustered"),
-        "prelude_summ": (("prelude_summ",), "edit_cost", "user_doc_stratified"),
-        "prelude_email": (("prelude_email",), "edit_cost", "user_doc_stratified"),
-        "prelude_acc": (("prelude_summ", "prelude_email"), "pref_acc", "user_doc_stratified"),
+        "hs2_crea": (("hs2_creative",), "armorm_if_100", "hs2"),
+        "hs2_conc": (("hs2_concise",), "armorm_if_100", "hs2"),
+        "hs2_2d_conf": (("hs2_formal_concise", "hs2_creative_concise"), "armorm_if_100", "hs2"),
+        "hs2_2d_jsr": (("hs2_formal_concise", "hs2_creative_concise"), "jsr_ge4", "hs2"),
+        "prelude_summ": (("prelude_summ",), "edit_cost", "prelude"),
+        "prelude_email": (("prelude_email",), "edit_cost", "prelude"),
+        "prelude_acc": (("prelude_summ", "prelude_email"), "pref_acc", "prelude"),
     }
-
-    def _merge_item_maps(bb_k: str, m_k: str, ds_tuple: tuple[str, ...]) -> dict[int, dict[str, dict[str, float]]]:
-        if len(ds_tuple) == 1:
-            return cell_items.get((bb_k, m_k, ds_tuple[0]), {})
-        merged: dict[int, dict[str, dict[str, float]]] = {}
-        seed_sets = [set(cell_items.get((bb_k, m_k, ds), {})) for ds in ds_tuple]
-        common = sorted(set.intersection(*seed_sets)) if seed_sets else []
-        for s in common:
-            out_s: dict[str, dict[str, float]] = {}
-            for ds in ds_tuple:
-                for uid, vals in cell_items[(bb_k, m_k, ds)][s].items():
-                    out_s[f"{ds}::{uid}"] = vals
-            merged[s] = out_s
-        return merged
 
     for bb in backbones:
         ours_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == "pref_sdpo"), None)
         if ours_row is None:
             continue
-        for metric_k, (ds_tuple, item_field, level_name) in metric_item_specs.items():
-            family_keys: list[str] = []
-            family_pvals: dict[str, float | None] = {}
-            ours_items = _merge_item_maps(bb, "pref_sdpo", ds_tuple)
+        for metric_k, (ds_tuple, item_field, kind) in metric_item_specs.items():
+            table1_family_pvals: dict[str, float | None] = {}
+            table1_family_keys: list[str] = []
             for base_m in compare_baselines:
                 base_row = next((r for r in rows_out if r["backbone"] == bb and r["method"] == base_m), None)
                 if base_row is None:
                     continue
-                base_items = _merge_item_maps(bb, base_m, ds_tuple)
-                res = _clustered_diff_test(ours_items, base_items, item_field, level_name=level_name)
+                if kind == "hs2":
+                    res = _hs2_question_clustered_test(cell_items, bb, "pref_sdpo", base_m, ds_tuple, item_field)
+                else:
+                    res = _prelude_stratified_test(cell_items, bb, "pref_sdpo", base_m, ds_tuple, item_field)
+
                 if res is None:
                     map_a = ours_row["raw_seed_maps"].get(metric_k, {})
                     map_b = base_row["raw_seed_maps"].get(metric_k, {})
                     common_seeds = sorted(set(map_a) & set(map_b))
                     if not common_seeds:
                         continue
-                    res = paired_bootstrap_ci(
-                        [map_a[s] for s in common_seeds],
-                        [map_b[s] for s in common_seeds],
-                    )
-                    res["seeds"] = [int(s) for s in common_seeds]
-                    res["level"] = "seed_fallback_underpowered"
+                    diffs = [map_a[s] - map_b[s] for s in common_seeds]
+                    res = {
+                        "mean_diff": round(sum(diffs) / len(diffs), 4),
+                        "ci_95": None,
+                        "p_value": None,
+                        "n_units": 0,
+                        "significant": None,
+                        "seeds": [int(s) for s in common_seeds],
+                        "level": "insufficient_item_scores",
+                    }
+
                 sig_key = f"{bb}::pref_sdpo_vs_{base_m}::{metric_k}"
+                in_t1_family = base_m in HOLM_TABLE1_BASELINES
+                res["holm_family"] = "table1_primary" if in_t1_family else "non_table1_exploratory"
+                res["p_holm"] = None
+                res["significant_holm"] = None
                 sig_tests[sig_key] = res
-                family_keys.append(sig_key)
-                family_pvals[sig_key] = res.get("p_value")
-            holm_map = apply_holm_bonferroni(family_pvals)
-            for k in family_keys:
+                if in_t1_family:
+                    table1_family_keys.append(sig_key)
+                    table1_family_pvals[sig_key] = res.get("p_value")
+
+            holm_map = apply_holm_bonferroni(table1_family_pvals)
+            for k in table1_family_keys:
                 sig_tests[k]["p_holm"] = holm_map[k]
                 if holm_map[k] is not None:
                     sig_tests[k]["significant_holm"] = bool(holm_map[k] < 0.05)
@@ -517,7 +635,6 @@ def summarize_directory(
         md.extend(_md_block("## Privileged Self-Teacher Reference (Table 3 / §5, Mem = ✓)", privileged_rows))
     (dest / "table1.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
-    # LaTeX Table 1 (Strictly 5 Paper Zero-Prompt Methods x 7 Result Metrics)
     tex = [
         r"\begin{table*}[t]",
         r"\centering",

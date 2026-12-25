@@ -250,7 +250,15 @@ def run_bench_latency(
             _sync()
             t_pf0 = time.perf_counter()
             with torch.no_grad():
-                model(input_ids=inp, attention_mask=attn, use_cache=True)
+                model.generate(
+                    input_ids=inp,
+                    attention_mask=attn,
+                    do_sample=False,
+                    num_beams=1,
+                    max_new_tokens=1,
+                    pad_token_id=pad_id,
+                    eos_token_id=tokenizer.eos_token_id,
+                )
             _sync()
             ttft_ms = (time.perf_counter() - t_pf0) * 1000.0
         _sync()
@@ -646,6 +654,96 @@ def evaluate_run(args, *, shared_judge=None) -> dict[str, Any]:
     return out
 
 
+def merge_pointwise_scores(
+    eval_dir: str | Path,
+    pointwise_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge per-item DeepSeek Pointwise judge rows (style/brevity/quality/overall) into eval_item_scores.jsonl & eval_summary.json."""
+    target = Path(eval_dir)
+    item_path = target / "eval_item_scores.jsonl"
+    summary_path = target / "eval_summary.json"
+
+    by_id: dict[str, dict[str, Any]] = {}
+    if item_path.is_file():
+        with item_path.open(encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    row = json.loads(line)
+                    by_id[str(row["id"])] = row
+
+    jsr4_vals: list[float] = []
+    jsr43_vals: list[float] = []
+    qual_vals: list[float] = []
+    style_vals: list[float] = []
+    brev_vals: list[float] = []
+    overall_vals: list[float] = []
+
+    for p_row in pointwise_rows:
+        qid = str(p_row.get("id") or p_row.get("question_id") or "")
+        if not qid:
+            continue
+        style = p_row.get("style")
+        brev = p_row.get("brevity")
+        qual = p_row.get("quality")
+        overall = p_row.get("overall")
+        jsr4 = p_row.get("jsr_ge4")
+        if jsr4 is None and style is not None and brev is not None:
+            jsr4 = 100.0 if (float(style) >= 4.0 and float(brev) >= 4.0) else 0.0
+        jsr43 = p_row.get("jsr_4_3")
+        if jsr43 is None and style is not None and brev is not None:
+            jsr43 = 100.0 if (
+                (float(style) >= 4.0 and float(brev) >= 3.0)
+                or (float(style) >= 3.0 and float(brev) >= 4.0)
+            ) else 0.0
+
+        rec = by_id.setdefault(qid, {"id": qid})
+        if jsr4 is not None:
+            rec["jsr_ge4"] = round(float(jsr4), 4)
+            jsr4_vals.append(float(jsr4))
+        if jsr43 is not None:
+            rec["jsr_4_3"] = round(float(jsr43), 4)
+            jsr43_vals.append(float(jsr43))
+        if qual is not None:
+            rec["quality"] = round(float(qual), 4)
+            qual_vals.append(float(qual))
+        if style is not None:
+            rec["style"] = round(float(style), 4)
+            style_vals.append(float(style))
+        if brev is not None:
+            rec["brevity"] = round(float(brev), 4)
+            brev_vals.append(float(brev))
+        if overall is not None:
+            rec["overall"] = round(float(overall), 4)
+            overall_vals.append(float(overall))
+
+    ordered_rows = [by_id[k] for k in sorted(by_id)]
+    item_path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_rows) + ("\n" if ordered_rows else ""),
+        encoding="utf-8",
+    )
+
+    agg: dict[str, Any] = {}
+    if jsr4_vals:
+        agg["jsr_ge4"] = round(sum(jsr4_vals) / len(jsr4_vals), 2)
+    if jsr43_vals:
+        agg["jsr_4_3"] = round(sum(jsr43_vals) / len(jsr43_vals), 2)
+    if qual_vals:
+        agg["quality"] = round(sum(qual_vals) / len(qual_vals), 4)
+    if style_vals:
+        agg["style"] = round(sum(style_vals) / len(style_vals), 4)
+    if brev_vals:
+        agg["brevity"] = round(sum(brev_vals) / len(brev_vals), 4)
+    if overall_vals:
+        agg["overall"] = round(sum(overall_vals) / len(overall_vals), 4)
+
+    if summary_path.is_file():
+        summ = json.loads(summary_path.read_text(encoding="utf-8"))
+        summ.setdefault("metrics", {}).update(agg)
+        summary_path.write_text(json.dumps(summ, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return summ
+    return {"metrics": agg, "num_items": len(ordered_rows)}
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Pref-SDPO unified evaluation")
     p.add_argument("--run_dir", required=True)
@@ -675,12 +773,20 @@ def parse_args(argv=None):
     p.add_argument("--gen_only", action="store_true")
     p.add_argument("--score_only", action="store_true")
     p.add_argument("--score_workers", type=int, default=8)
+    p.add_argument("--merge_pointwise", default=None, help="CPU-only: merge DeepSeek Pointwise JSONL into eval_item_scores.jsonl & eval_summary.json")
     p.add_argument("--output_path", default=None)
     return p.parse_args(argv)
 
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    if args.merge_pointwise:
+        eval_dir = resolve_eval_dir(Path(args.run_dir), getattr(args, "eval_tag", None))
+        with Path(args.merge_pointwise).open(encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        res = merge_pointwise_scores(eval_dir, rows)
+        print(f"[eval_main] Merged {len(rows)} pointwise rows into {eval_dir}: {res.get('metrics')}", flush=True)
+        return
     boundary()
     progress(phase="evaluation", output=str(Path(args.run_dir).resolve()))
     with GpuSlot(args.device) if home() and not args.device.startswith("cpu") else nullcontext():

@@ -49,7 +49,7 @@ class _ToyLM(nn.Module):
             self.head.lora_B.normal_(0.0, 0.5)
         self.config = type("Cfg", (), {"eos_token_id": 2})()
 
-    def forward(self, input_ids, attention_mask=None, use_cache=False):
+    def forward(self, input_ids, attention_mask=None, use_cache=False, **kwargs):
         h = self.emb(input_ids)
         # Simple causal prefix mixing so logits depend on the prompt context
         pos = torch.arange(1, h.shape[1] + 1, device=h.device, dtype=h.dtype).view(1, -1, 1)
@@ -268,7 +268,7 @@ def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
     assert hs2_e.teacher_support_weight == 0.5
     assert hs2_e.task_kl_scope == "teacher_only"
     assert hs2_e.max_new_tokens == 256
-    assert 5 in hs2_e.extra_save_rounds
+    assert 5 in hs2_e.extra_save_rounds and 25 in hs2_e.extra_save_rounds
     assert hs2_e.reuse_profile_from is None
 
     summ_e = next(s for s in specs if s.dataset == "prelude_summ" and s.method == "pref_sdpo")
@@ -290,6 +290,10 @@ def test_build_unit_specs_m2a_frozen_e_and_reuse_wiring(tmp_path):
 
 
 def test_independent_online_mirror_runs_without_guideline():
+    from pref_sdpo.baselines import MIRROR_REVISION_USER_TEMPLATE
+
+    low = MIRROR_REVISION_USER_TEMPLATE.lower()
+    assert "concise" not in low and "brief" not in low
     tok = _ToyTokenizer()
     model = _ToyLM()
     sample = _sample()
@@ -336,13 +340,28 @@ def test_eval_tag_isolation_and_ttft_latency_metrics(tmp_path):
 
 def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
     import json
-    from pref_sdpo.summarize_table1 import apply_holm_bonferroni, summarize_directory
+    from pref_sdpo.eval_main import merge_pointwise_scores
+    from pref_sdpo.summarize_table1 import (
+        apply_holm_bonferroni,
+        prelude_two_stage_bootstrap_ci,
+        summarize_directory,
+    )
 
     # Verify Holm-Bonferroni ordering and monotonicity
     adj = apply_holm_bonferroni({"a": 0.01, "b": 0.04, "c": 0.03})
     assert adj["a"] == 0.03 and adj["c"] == 0.06 and adj["b"] == 0.06
 
-    # Write 3-seed per-item scores for pref_sdpo, teacher_sft, online_dpo, online_icl, plus a privileged oracle
+    # Verify true two-stage PRELUDE bootstrap (user -> doc) + per-user doc CIs
+    p_res = prelude_two_stage_bootstrap_ci(
+        {"u1": [-5.0, -4.0, -6.0, -5.5], "u2": [-3.0, -3.5, -2.5, -4.0], "u3": [-4.5, -5.0, -4.0, -4.2]},
+        num_boot=500,
+        seed=42,
+    )
+    assert p_res["n_users"] == 3 and p_res["n_units"] == 12
+    assert set(p_res["per_user"]) == {"u1", "u2", "u3"}
+    assert p_res["significant"] is True
+
+    # Write 3-seed per-item ArmoRM scores (initially WITHOUT per-item JSR)
     for s in (42, 123, 456):
         for m, base_v, jsr_v in (
             ("pref_sdpo", 74.0, 38.0),
@@ -372,7 +391,6 @@ def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
                     ),
                     encoding="utf-8",
                 )
-        # Tagged eval_512 and privileged oracle must NOT pollute Table 1
         d512 = tmp_path / "hs2_formal_concise" / "pref_sdpo" / f"seed_{s}" / "eval_budget_512"
         d512.mkdir(parents=True, exist_ok=True)
         (d512 / "eval_summary.json").write_text(
@@ -388,11 +406,41 @@ def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
 
     out = tmp_path / "out"
     payload = summarize_directory(tmp_path, out)
+
+    # 1) HS2 2D IF clusters strictly by unique question ID (20, NOT 40!)
     sig = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_conf"]
     assert sig["level"] == "question_clustered"
-    assert sig["n_units"] == 40
+    assert sig["n_units"] == 20
+    assert sig["holm_family"] == "table1_primary"
     assert sig["significant"] is True
     assert sig["significant_holm"] is True and sig["p_holm"] < 0.05
+
+    # 2) Appendix/non-Table1 baselines do NOT pollute the Table 1 Holm family
+    sig_dpo = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_online_dpo::hs2_2d_conf"]
+    assert sig_dpo["holm_family"] == "non_table1_exploratory"
+    assert sig_dpo["p_holm"] is None
+
+    # 3) Missing per-item JSR MUST NOT fall back to 3-seed significance
+    sig_jsr_missing = payload["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_jsr"]
+    assert sig_jsr_missing["level"] == "insufficient_item_scores"
+    assert sig_jsr_missing["significant"] is None and sig_jsr_missing["p_value"] is None
+
+    # 4) After merging per-item Pointwise rows via merge_pointwise_scores, 2D JSR gets question-level clustering (20)
+    for s in (42, 123, 456):
+        for ds in ("hs2_formal_concise", "hs2_creative_concise"):
+            merge_pointwise_scores(
+                tmp_path / ds / "pref_sdpo" / f"seed_{s}",
+                [{"id": f"q{i}", "style": 4, "brevity": 4 if i < 16 else 3, "quality": 4, "overall": 4} for i in range(20)],
+            )
+            merge_pointwise_scores(
+                tmp_path / ds / "teacher_sft" / f"seed_{s}",
+                [{"id": f"q{i}", "style": 4 if i < 6 else 3, "brevity": 4 if i < 6 else 3, "quality": 3, "overall": 3} for i in range(20)],
+            )
+    payload2 = summarize_directory(tmp_path, out)
+    sig_jsr = payload2["significance_tests"]["qwen2_7b::pref_sdpo_vs_teacher_sft::hs2_2d_jsr"]
+    assert sig_jsr["level"] == "question_clustered"
+    assert sig_jsr["n_units"] == 20
+    assert sig_jsr["significant_holm"] is True
 
     tex = (out / "table1.tex").read_text(encoding="utf-8")
     md = (out / "table1.md").read_text(encoding="utf-8")
@@ -401,3 +449,81 @@ def test_summarize_table1_five_methods_clustered_bootstrap_and_holm(tmp_path):
     assert "online\\_icl" not in tex and "online\\_dpo" not in tex
     assert "Appendix / Ablation Zero-Prompt Methods" in md
     assert "Privileged Self-Teacher Reference" in md
+
+
+def test_anchor_rng_does_not_shift_replay_rng(monkeypatch, tmp_path):
+    """Turning off Anchor KL (beta_anc=0) must never shift the replay RNG state."""
+    import random
+    import pref_sdpo.batched_ops as bops
+
+    monkeypatch.setattr(bops, "require_gpu_guard", lambda *a, **kw: None)
+    tok = _ToyTokenizer()
+    model = _ToyLM()
+    anchor_pool = [f"Anchor query {i}" for i in range(6)]
+    cache = bops.AnchorResponseCache(
+        tmp_path / "anchor_cache.jsonl", backbone="qwen2_7b", model_family="qwen2"
+    )
+    for q in anchor_pool:
+        cache.responses[q] = "Anchor answer."
+
+    rec = _sample()
+    rec["active_rubric"] = "Be formal and concise."
+    rec["confidence_weight"] = 1.0
+
+    replay_rng_on = random.Random(42)
+    anchor_rng_on = random.Random(42 + 10007)
+    ok_on, _, stats_on, _ = bops.execute_batched_optimizer_step(
+        model,
+        tok,
+        "qwen2",
+        sample_record=rec,
+        batch=[rec],
+        method="pref_sdpo",
+        current_rubric="Be formal and concise.",
+        confidence_weight=1.0,
+        device=torch.device("cpu"),
+        seed=42,
+        round_idx=1,
+        attempt=0,
+        actual_steps=0,
+        effective_lr=1e-4,
+        beta_anc=0.03,
+        topk=8,
+        teacher_support_weight=0.5,
+        task_kl_scope="teacher_only",
+        anchor_pool=anchor_pool,
+        anchor_cache=cache,
+        rng=replay_rng_on,
+        anchor_rng=anchor_rng_on,
+    )
+    assert ok_on is True and stats_on["loss_anchor"] >= 0.0
+
+    replay_rng_off = random.Random(42)
+    anchor_rng_off = random.Random(42 + 10007)
+    ok_off, _, stats_off, _ = bops.execute_batched_optimizer_step(
+        model,
+        tok,
+        "qwen2",
+        sample_record=rec,
+        batch=[rec],
+        method="pref_sdpo",
+        current_rubric="Be formal and concise.",
+        confidence_weight=1.0,
+        device=torch.device("cpu"),
+        seed=42,
+        round_idx=1,
+        attempt=0,
+        actual_steps=0,
+        effective_lr=1e-4,
+        beta_anc=0.0,
+        topk=8,
+        teacher_support_weight=0.5,
+        task_kl_scope="teacher_only",
+        anchor_pool=anchor_pool,
+        anchor_cache=cache,
+        rng=replay_rng_off,
+        anchor_rng=anchor_rng_off,
+    )
+    assert ok_off is True and stats_off["loss_anchor"] == 0.0
+    assert replay_rng_on.getstate() == replay_rng_off.getstate()
+    assert anchor_rng_on.getstate() != anchor_rng_off.getstate()

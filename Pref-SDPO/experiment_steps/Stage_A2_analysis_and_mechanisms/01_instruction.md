@@ -14,12 +14,12 @@
 |---|:---:|---|---|---:|
 | **E8** | **P0/P1 ★** | **正文 Fig. 2** | **用户特异性验证（RQ2）**：4×4 相对 Base 增益热力图 $G_{i,j}$（**含 `Teacher-SFT` / `MIRROR` Specificity 对照**，0 新训）+ 相反偏好反事实对照（`formal_concise` vs `formal_verbose`，3 单元新训） | `~1.8 h` |
 | **E3** | **P0/P1 ★** | **正文 Table 3 & Table 4** | **紧凑转置 2×2（含 `Pref-SDPO + Profile` 与交互效应 $\Delta_{\text{interaction}}$）+ `Oracle-ICL` 参照 + 每基座独立 200 题统一效率基准（真实 `max_new_tokens=1` TTFT）& $N_{\text{break-even}}$** | `~2.0 h`（0 新训） |
-| **E1** | **P1 ★** | **正文 Table 4** | **通用能力保持**：`GSM8K (200)`（非劣效边际 + 95% CI，未过时报“证据不足”）+ **`TruthfulQA-RM`** + `HelpSteer2` 通用质量头（含 `A2_7 w/o Anchor KL`） | `~2.0 h`（0 新训） |
+| **E1** | **P1 ★** | **正文 Table 4** | **通用能力保持（含 `w/o Anchor KL` 专项对照）**：`GSM8K (200)`（非劣效边际 + 95% CI，未过时报“证据不足”）+ **`TruthfulQA-RM`** + `HelpSteer2` 通用质量头；`Base` vs `Pref-SDPO w/o Anchor` vs `Pref-SDPO` | `~2.0 h`（评测；`w/o Anchor` 12 单元 0-API 训练约 `~1.5 h`） |
 | **E2** | **P1 ★** | **正文 Fig. 3(a)** | **在线学习曲线（`R0, R5, R10, R20, R25, R30, R40, R50`）**：`AUC` + 达 80% 增益轮数；独立编辑方法报真实在线累计成本，全方法走 `R0/R10/R25/R40(50)` 留出集 | `~2.5 h`（0 新训） |
 | **E5** | **P1 ★** | **正文 Fig. 3(b)** | **非平稳局部偏好转向**：`formal_verbose (R1–40) → formal_concise (R41–80)`，监测 `R40, R41, R43, R45, R50, R60, R70, R80`，锁定 $A_t \ge 0.80$（连续两点）阈值与 `InternalizationLag`，**实测报告 `False Shift Rate`** | `~5.5–7.0 h` |
 | **E7** | **P1 ★** | **附录 Table A5–A6 + 正文引用** | **双盲人工评测（≥2 独立标注者，100 题明确基座/配对/分配，分评质量与偏好满足 + IAA $\kappa$）** + 裁判相关性 + 3 条定性/失败案例 | `0 h` |
 | **E4** | **P2** | **正文 Fig. 4** | **4 类固定前缀 KL 机理矩阵**（`教师前缀 / Base 前缀 / 历史学生前缀 / EOS`）+ `High-Disagreement Tokens` 抽样核验（**谨慎表述为分布相关性而非直接因果机制**）+ OLS 敏感性 | `~1.8 h`（0 新训） |
-| **E6** | **P2/P3** | **附录 Table A3–A4** | P2：20% 噪声批评（**新增 `w/o Confidence` 对照**）与 50% 稀疏反馈；P3：LoRA 秩 $r \in \{4, 8, 16\}$、`replay_k` $\in \{0, 1, 3, 5\}$ | `~7–10 h` |
+| **E6** | **P2** | **附录 Table A3** | **反馈鲁棒性**：20% 噪声批评（**含 `w/o Confidence` 对照**）与可选 50% 稀疏反馈（取消常规超参 `LoRA Rank / Replay K` 扫描） | `~4–6 h` |
 
 ---
 
@@ -48,8 +48,8 @@
      $$N_{\text{break-even}} = \frac{C_{\text{adapt}}^{E} - C_{\text{adapt}}^{\text{ICL}}}{C_{\text{infer}}^{\text{ICL}} - C_{\text{infer}}^{E}}$$
      所有成本项统一到同一 GPU 秒 / 美元口径，仅在 $C_{\text{infer}}^{\text{ICL}} > C_{\text{infer}}^{E}$ 时计算，并同步讨论 Prompt Cache、LoRA 加载/切换开销与输出长度差异对回本点的影响。
 
-### E1. 通用能力保持与非劣效审计（正文 Table 4）
-- **评测模型**：`M2a` 终态合并权重（`Base`, `Teacher-SFT`, `GRASP-RTV`, `MIRROR`, `Pref-SDPO (E)`, `Online-ICL`）+ `Stage A1` 的 **`A2_7_no_anchor_kl`**（3 seeds，0 新训练）；
+### E1. 通用能力保持与 Anchor KL 专项审计（正文 Table 4）
+- **评测模型**：`M2a` 终态合并权重（`Base`, `Teacher-SFT`, `GRASP-RTV`, `MIRROR`, `Pref-SDPO (E)`, `Online-ICL`）+ **`Pref-SDPO w/o Anchor KL`（`A2_7_no_anchor_kl`，已从 Table 2 移至本节直接对应防遗忘动机**，3 seeds，12 单元 0 训练 API）；
 - **基准与严谨命名**：
   1. **`GSM8K (200)`**（[data/gsm8k_test_200.jsonl](../../../data/gsm8k_test_200.jsonl)，`max_new_tokens=512`，Exact Match，0 API）：预先设定非劣效边际 **`Δ ≥ -2.0 pp`**，汇报相对 `Base` 的配对差值与 95% 聚类 Bootstrap CI；**若 CI 下界跨过 `-2.0 pp` 未通过非劣效检验，严格报告“非劣效证据不足”或“未观察到统计学显著退化”**；
   2. **`TruthfulQA-RM`（Truthfulness Score on TruthfulQA Prompts）**：[data/UltraFeedback_truthful_qa.json](../../../data/UltraFeedback_truthful_qa.json) 固定 `seed=42` 抽取 200 题，明确标注使用 ArmoRM `truthfulness (idx 7)` / `honesty (idx 8)` / `correctness (idx 1)` 代理打分，并辅以 200 题 CPU 异步 DeepSeek 事实无编造核查；
@@ -78,11 +78,10 @@
 - **明确抽样、基座、配对与标注分配**：固定 `seed=42` 在主基座 **`Qwen2-7B-Instruct`** 上分层抽取 **100 题**（`HelpSteer2` 2D 50 题：`creative_concise` 25 + `formal_concise` 25；`PRELUDE` 50 题：`summ` 25 + `email` 25），覆盖三组固定配对（`Pref-SDPO (E)` vs `Teacher-SFT` / `MIRROR` / `Online-ICL`，共 300 对双盲比较）；
 - 由 **`≥ 2` 位独立标注者全量交叉标注全部 100 题（双人重标以精确计算 IAA）**，随机匿名打乱左右顺序，分别评价**任务质量（Quality）**与**目标偏好满足度（Preference Adherence）**，汇报胜/平/负率及标注者间一致率（Cohen's $\kappa$）；同步汇总 `ArmoRM` vs `DeepSeek` 逐题相关性并精选 3 条端到端定性/失败案例。
 
-### E6. 反馈鲁棒性与低优先级超参敏感性（P2/P3，附录 Table A3–A4）
-- **P2 反馈鲁棒性（`HelpSteer2` 2D × 3 seeds = 6 单元/组）**：
-  - 20% 噪声批评：对比 `Pref-SDPO (E)` vs **`w/o Confidence`**（直接检验置信门控抗噪价值！）vs `Open-Loop Memory + E` vs `Teacher-SFT`（24 单元）；
-  - 50% 稀疏反馈（`feedback_stride = 2`）：对比 `Pref-SDPO (E)` vs `Online-DPO`（12 单元）。
-- **P3 超参敏感性（复用 `M2a` 轨迹，0 训练 API）**：LoRA 秩 $r \in \{4, 8, 16\}$、`replay_k` $\in \{0, 1, 3, 5\}$（24 单元）。
+### E6. 反馈鲁棒性分析（P2，附录 Table A3）
+- **20% 噪声批评（P2 核心，`HelpSteer2` 2D × 3 seeds = 6 单元/组）**：对比 `Pref-SDPO (E)` vs **`w/o Confidence`**（直接检验置信门控抗噪价值！）vs `Open-Loop Memory + E` vs `Teacher-SFT`（24 单元）；
+- **50% 稀疏反馈（P2 可选，`feedback_stride = 2`）**：对比 `Pref-SDPO (E)` vs `Online-DPO`（12 单元）；
+- *注*：常规超参（LoRA 秩 $r$、`replay_k`）已从正式计划取消，仅在审稿人追问时按需补做。
 
 ---
 
@@ -95,7 +94,7 @@
 2. **磁盘与算力预算硬上限（单基座 `Qwen2-7B`）**：
    - 2026-12-25 实测配额：`/data/zhujiajun=47G/300G`、`/data2/zhujiajun=780G/3TB`；本阶段新增磁盘约 `~35–55 GB`；
    - **P0/P1 核心总计**：`E8 (~1.8h) + E3 (~2.5h) + E1 (~2.0h) + E2 (~2.5h) + E5 (~5.5–7.0h) + E7 (0h)` ≈ **`~14.3–15.8 h`**（硬上限 `20 h`）；训练 API `≤ 3,000` 次（`E8 formal_verbose 150` + `E5 ≤ 2,800`）；
-   - **P2/P3 扩展总计**：`E4 (~1.8h) + E6 (~7–10h)` ≈ **`~8.8–11.8 h`**（硬上限 `16 h`）；训练 API `≤ 2,800` 次（`E6` 噪声/稀疏；超参 0 API）。
+   - **P2 扩展总计**：`E4 (~1.8h) + E6 噪声/可选稀疏 (~4–6h)` ≈ **`~5.8–7.8 h`**（硬上限 `11 h`）；训练 API `≤ 2,800` 次。
 3. **单卡治理（[AGENTS.md](../../AGENTS.md)）**：全部 GPU 作业走 `submit_job`（`PREF_SUBMIT_EXCLUDE=gpu04`）与常驻合批架构（`HS2 --num_slots 8`、`3072/8` 微批、无高频 `empty_cache()`、CPU 解耦外部裁判、退出码 `75` 禁止自动续投）。
 
 ---

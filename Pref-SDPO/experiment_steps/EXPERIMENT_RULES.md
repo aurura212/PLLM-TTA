@@ -79,6 +79,8 @@
    - 裁判 API 评测脚本一律在 CPU 节点异步执行，不空占 GPU 卡时。
 5. **阶段推进门禁**：
    - 前一实验步未完成 `03_conclusion.md` 且未通过全部 Go/No-Go 门槛前，不得启动下一实验步的大规模算力或付费 API 运行。
+6. **Slurm 分区与 GPU 资源选择红线**：
+   - 任何作业申请 GPU、CPU、内存或指定节点/分区时，必须严格遵守第五节《Slurm 分区设置与 GPU 资源选择规范》：**实验前的验证**（功能验证、冒烟测试、短程试跑与交互式调试）**统一选用 `debug` 分区显卡**（`gpu05` 4×40G MIG 小卡，允许交互，≤ `10 核/GPU`、≤ `120G/GPU`），避免占用正式 80G 卡；正式批处理训练/评测与 80G 满载验收使用 `gpu` 分区（`gpu[01-03, 05]`，其中 `gpu05` 仅 6 卡，≤ `11 核/GPU`、≤ `125G/GPU`，禁交互）；`gpu_heavy`（`gpu04`）**仅允许 8 卡批处理任务**；`cpu`（≤ `4 核` / `40GB`）与 `cpu_heavy`（≤ `48 核` / `48GB`）严禁申请 GPU。
 
 ---
 
@@ -119,6 +121,28 @@
 | **磁盘空间写满（`ENOSPC`）或超配额** | `/data` 写满（如 `119258` 遇 `500G/500G`）或用户目录超配额（`/data/zhujiajun` `300G`、`/data2/zhujiajun` `3TB`）导致无法写 checkpoint、`summary.json` 或 traceback，作业静默异常退出 | 提交前必须执行 `df -h /data /data2` 与 `du -sh /data/zhujiajun /data2/zhujiajun` 评估当前占用、可用空间与预期增量（**`/data/zhujiajun` ≤ `300G`**、**`/data2/zhujiajun` ≤ `3TB`**，且安全余量 ≥ 30 GB、`≥` 预估增量的 2×）；不足或逼近配额时优先清理离线压测临时 `*.pt`（保留 `summary.json`/`samples.csv`/`qualified/*.json`）、`_smoke_*` 或经确认的旧废弃 `_archive_*` |
 | **环境与离线权重不匹配** | `tpop` 与 `verl` 环境依赖不同、Python 3.10 f-string 反斜杠报错、计算节点无网拉 HF | 统一 `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` 与本地权重路径；核心包避免非标三方依赖；每次改脚本跑 `bash -n`，改代码跑 `verl/bin/pytest Pref-SDPO/tests -v` |
 
+### Slurm 分区设置与 GPU 资源选择规范（强制）
+
+选择与申请 GPU/CPU 资源时，所有脚本、提交器调用与实验指令必须严格符合集群 Slurm 分区配置要求：
+
+| 分区 | 节点列表 | 单节点规格 | CPU 限额 | 内存限额 | GPU 限额 | 备注 |
+|---|---|---|---|---|---|---|
+| `gpu` | `gpu[01-03, 05]` | `8 [gpu01-03] / 6 [gpu05] * Tesla H100 80G NVLink, 96C192T, 2T内存` | 默认 `11核/GPU`，最高 `11核/GPU` | 默认 `125G/GPU`，最高 `125G/GPU` | 最低 `1GPU/Job`，最高见 QOS | `gpu05` 节点为 6 卡，**不允许提交交互式任务** |
+| `gpu_heavy` | `gpu[04]` | `8 * Tesla H100 80G NVLink, 96C192T, 2T内存` | 默认 `11核/GPU`，最高 `11核/GPU` | 默认 `125G/GPU`，最高 `125G/GPU` | 最低 `1GPU/Job`，最高见 QOS | **仅允许 8 卡任务**，**不允许提交交互式任务** |
+| `cpu` | `gpu[01-04]` | `8 * Tesla H100 80G NVLink, 96C192T, 2T内存` | `4核每任务` | `40GB每任务` | **不允许提交 GPU 任务** | — |
+| `cpu_heavy` | `gpu[01-04]` | `8 * Tesla H100 80G NVLink, 96C192T, 2T内存` | `48核每任务` | `48GB每任务` | **不允许提交 GPU 任务** | — |
+| `debug` | `gpu05` | `4 * Tesla H100 40G (MIG切分), 96C192T, 2T内存` | 默认 `10核/GPU`，最高 `10核/GPU` | 默认 `120G/GPU`，最高 `120G/GPU` | 最低 `1GPU/Job`，最高见 QOS | 使用 MIG 切分出 4 张 40G 小卡，**允许提交交互式任务** |
+
+**GPU 与分区选择硬规定**：
+1. **实验前的验证强制选用 `debug` 分区显卡**：所有正式实验启动前的验证任务（含代码/入口功能验证、冒烟测试、短程试跑及交互式调试）**必须优先统一选用 `debug` 分区**（`gpu05` 的 4 张 `40G` MIG 切分小卡，允许交互式任务，申请上限 `≤ 10 核/GPU`、`≤ 120G/GPU`），严禁将实验前验证直接投向 `gpu` / `gpu_heavy` 占用正式 80G 算力卡；验证配置须适配单卡 `40G` 显存。因 `debug` 单卡为 `40G` 显存，不得在 `debug` 分区运行依赖 `48–62 GiB` 显存黄金带的正式大规模训练，也不得以 `debug` 分区短测替代 80G H100 满载实卡资源验收证明。
+2. **正式 80G H100 批处理作业选 `gpu` 分区**：正式单卡及 1–6 卡训练、全量评测及 80G 满载实卡资源验收统一提交至 `gpu` 分区（`Pref-SDPO` 经 `pref_sdpo.gpu_submit.submit_job` 提交），严禁提交交互式任务（如 `srun --pty` / `salloc`）；因 `gpu05` 仅 6 卡，申请 `7–8` 卡作业不得定向至 `gpu05`。
+3. **8 卡整机批处理任务方可选择 `gpu_heavy` 分区**：`gpu_heavy`（`gpu04`）**仅允许 8 卡批处理任务**，严禁提交 1–7 卡作业或交互式任务。
+4. **严格遵守单卡 CPU、内存与 QOS 上限**：
+   - `gpu` / `gpu_heavy` 分区：`--cpus-per-task ≤ 11 × GPU数`、申请内存 `≤ 125G × GPU数`、GPU `≥ 1` 且不超过 QOS 上限（单卡作业须满足 `cpus ≤ 11`、`mem ≤ 125G`）；
+   - `debug` 分区：`--cpus-per-task ≤ 10 × GPU数`、申请内存 `≤ 120G × GPU数`、GPU `≥ 1` 且不超过 QOS 上限；
+   - `cpu` 分区：`cpus ≤ 4`、`mem ≤ 40GB`；`cpu_heavy` 分区：`cpus ≤ 48`、`mem ≤ 48GB`；两个 CPU 分区均**严禁**申请 GPU（外部 API 评分与汇总统一走 CPU 分区）。
+5. **节点限定须与分区匹配**：使用 `--nodelist` 或 `PREF_SUBMIT_EXCLUDE` 时，指定/保留的节点必须落在目标分区的合法节点列表内（`gpu`: `gpu[01-03, 05]`，`gpu_heavy`: `gpu04`，`debug`: `gpu05`，`cpu`/`cpu_heavy`: `gpu[01-04]`），且不得将目标分区可用节点全部排除。
+
 ### 单卡资源验收与恢复（强制）
 
 > 2026-12-22 / 2026-12-23 用户授权例外仅适用于本次 M1b 固定监督四组正式对照（`qwen2_hs2_fixed`）与沿用同常驻 8 槽引擎的 M1c 2×2 因子拆解（`qwen2_hs2_m1c`）。免除独立实卡事前验收和匹配证明要求，保留告警、正式提交入口、运行时监管、资源阈值、预算和质量门禁。
@@ -141,6 +165,7 @@
 - [ ] **代码与脚本回归**：改过脚本已通过 `bash -n`，改过 `pref_sdpo/` 已在 `verl` 环境下通过全量纯 CPU `pytest`（`0 failed`）。
 - [ ] **代理存活与自动注入**：登录节点 `pgrep -af api_proxy.py` 在线；Slurm 脚本会在计算节点自动注入且校验 `TPOP2_HTTPS_PROXY` 非空（不打印任何密钥/Token）。
 - [ ] 已执行 GPU 资源预检，负载验收、剩余卡时与暂停恢复方案已核验。
+- [ ] **Slurm 分区与 GPU/CPU 资源合规**：已对照《Slurm 分区设置与 GPU 资源选择规范》核验分区、卡数、显存规格、节点列表及 CPU/内存配额（**实验前验证强制选用 `debug`** `gpu05` 40G MIG 小卡且 `≤ 10 核/GPU`、`≤ 120G/GPU`，允许交互但不替代 80G 正式训练/满载验收；正式批处理走 `gpu` 且 `≤ 11 核/GPU`、`≤ 125G/GPU`、`gpu05` 仅 6 卡、禁交互；`gpu_heavy` 仅 8 卡批处理；`cpu` `≤ 4核/40GB`、`cpu_heavy` `≤ 48核/48GB` 且不申 GPU）。
 - [ ] **防 OOM 与防 Guard 保护**：双 worker 并发已配置 `PREF_SDPO_GPU_LOCK`（`GpuSlot`）；长文任务已启用 `--gradient_checkpointing` 且收紧 `--eval_batch_size`；设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。
 - [ ] **M0g 高 GPU 利用率硬配置**：强制走 `pref_sdpo.resident_engine` 常驻合批（HS2 `num_slots=8` / PRELUDE `num_slots=6`，单方法凑满并发槽位），`max_tokens_per_microbatch=3072`，禁止训练期常驻 `ArmoRM` 及循环内高频 `torch.cuda.empty_cache()`，状态读盘调用 `gpu_guard.read()`。
 - [ ] **磁盘容量与配额预检（强制）**：已执行 `df -h /data /data2` 与 `du -sh /data/zhujiajun /data2/zhujiajun`，并对照本作业预期 checkpoint/日志/评测增量核验余量（**`/data/zhujiajun` ≤ `300G`**、**`/data2/zhujiajun` ≤ `3TB`**，且可用空间 ≥ 30 GB、`≥` 预估增量的 2×）；空间不足或逼近配额时必须先清理临时压测 `*.pt`、`_smoke_*` 或经用户确认的旧废弃归档后再提交（严禁误删正式实验结果、API 缓存及监控摘要）。

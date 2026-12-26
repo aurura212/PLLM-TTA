@@ -495,7 +495,7 @@ def _build_slot_spec(
             "pol_als": s_als,
             "ref_als": [],
             "tea_als": t_als,
-            "self_teacher": True,
+            "self_teacher": False,
         }
 
     # pref_sdpo
@@ -788,9 +788,9 @@ def execute_batched_optimizer_step(
             anchor_cache.warm_queries(model, tokenizer, [aq], device=device, batch_size=1)
         anc_al = anchor_cache.get_aligned(aq, tokenizer)
 
-    # Deduplicated frozen forward pass across ref + tea + anchor sequences.
-    # MIRROR uses a self-teacher (sg[pi_theta] with LoRA active, eval mode), so its
-    # teacher prompts run in a separate no-grad pass outside disable_lora.
+    # Deduplicated frozen forward pass across ref + tea + anchor sequences (with LoRA disabled).
+    # MIRROR uses the frozen initial base snapshot pi_theta0 (Appendix A.4 / Table 12), so it
+    # shares frozen_als; self_tea_als remains supported only for explicit opt-in specs.
     frozen_als: list[dict[str, Any]] = []
     frozen_key_to_idx: dict[tuple[int, ...], int] = {}
     self_tea_als: list[dict[str, Any]] = []

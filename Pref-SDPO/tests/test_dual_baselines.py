@@ -112,23 +112,35 @@ def test_new_baselines_loss_and_grads():
     assert info["loss_kl"] == 0.0
 
 
-def test_mirror_uses_self_teacher_with_lora_active():
+def test_mirror_uses_frozen_base_teacher():
+    from pref_sdpo.baselines import _response_logits
+    from pref_sdpo.losses import distillation_jsd
+    from pref_sdpo.templates import align_response
+
     torch.manual_seed(1)
     tok = _ToyTokenizer()
     model = _ToyLM()
     dev = torch.device("cpu")
     sample = _sample()
 
-    # With active LoRA, MIRROR teacher logits differ from frozen base logits.
+    # Official MIRROR main-table setting (Appendix A.4 / Table 12): frozen initial base teacher pi_theta0
+    # (LoRA disabled), evaluated against the active LoRA student policy logits.
+    t_prompt = build_mirror_teacher_user(sample["query"], sample["pos_text"])
+    s_al = align_response(tok, "qwen2", sample["query"], sample["student_rollouts"][0], include_eos=True)
+    t_al = align_response(tok, "qwen2", t_prompt, sample["student_rollouts"][0], include_eos=True)
     with torch.no_grad():
-        loss_active, _ = compute_method_sample_loss(
+        loss_mirror, _ = compute_method_sample_loss(
             model, tok, "qwen2", sample, method="mirror", guideline="g", device=dev, topk=8
         )
         with disable_lora(model):
-            loss_base, _ = compute_method_sample_loss(
-                model, tok, "qwen2", sample, method="mirror", guideline="g", device=dev, topk=8
-            )
-    assert abs(loss_active.item() - loss_base.item()) > 1e-6
+            frozen_tea_l = _response_logits(model, t_al, dev)
+        active_pol_l = _response_logits(model, s_al, dev)
+        expected = distillation_jsd(active_pol_l, frozen_tea_l, frozen_tea_l, topk=8, weighting="uniform", seed=0)
+        # Contrast with shared-parameter sg[pi_theta] teacher (LoRA active) — must NOT equal it!
+        active_tea_l = _response_logits(model, t_al, dev)
+        shared_loss = distillation_jsd(active_pol_l, active_tea_l, active_tea_l, topk=8, weighting="uniform", seed=0)
+    assert abs(loss_mirror.item() - expected.item()) < 1e-6
+    assert abs(loss_mirror.item() - shared_loss.item()) > 1e-6
 
 
 def test_batched_slot_spec_matches_baselines():
@@ -155,7 +167,7 @@ def test_batched_slot_spec_matches_baselines():
         tokenizer=tok, model_family="qwen2", weight_seed=42,
     )
     assert spec_m["active"] and spec_m["kind"] == "mirror"
-    assert spec_m["self_teacher"] is True
+    assert spec_m["self_teacher"] is False
     assert spec_m["ref_als"] == []
 
     # Verify slot loss math runs cleanly
@@ -301,7 +313,7 @@ def test_independent_online_mirror_runs_without_guideline():
         sample, method="mirror", guideline="", confidence=1.0,
         tokenizer=tok, model_family="qwen2", weight_seed=42,
     )
-    assert spec["active"] and spec["kind"] == "mirror" and spec["self_teacher"] is True
+    assert spec["active"] and spec["kind"] == "mirror" and spec["self_teacher"] is False
     loss, info = compute_method_sample_loss(
         model, tok, "qwen2", sample, method="mirror", guideline="", device=torch.device("cpu"), topk=8
     )

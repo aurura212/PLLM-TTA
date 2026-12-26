@@ -486,8 +486,9 @@ def compute_method_sample_loss(
         total = float(jsd_scale) * l_sdpo + beta_kl * l_kl
         return total, {"loss_distill": float(l_sdpo.item()), "loss_kl": float(l_kl.item())}
 
-    # MIRROR (rabbitrose/MIRROR): self-teacher sg[pi_theta(.|c_T)] with reference solution,
-    # pure generalized JSD (beta=0.5) on student rollout, no SFT, no confidence gate, no task KL.
+    # MIRROR (official main-table setting, Appendix A.4 & Table 12): frozen initial base teacher
+    # pi_theta0(.|c_T) conditioned on the reference solution, pure generalized JSD (beta=0.5) on
+    # the student's own online rollout, no SFT, no confidence gate, no task KL.
     if method == "mirror":
         ref_txt = str(sample.get("pos_text") or "").strip() or (tea_rollouts[0] if tea_rollouts else "")
         if not stu_rollouts or not ref_txt:
@@ -508,7 +509,7 @@ def compute_method_sample_loss(
                 raise AssertionError(f"MIRROR tokenization mismatch on round={sample.get('round')}")
             model.eval()
             try:
-                with torch.no_grad():
+                with disable_lora(model), torch.no_grad():
                     tea_l = _response_logits(model, t_al, device)
             finally:
                 if was_training:

@@ -1,6 +1,6 @@
 # `Pref-SDPO (E)` 主表（Table 1）实验计划（2026-12-25 终审修订版）
 
-> **范围与协议声明**：本计划针对论文正文 **Table 1（严格零提示在线个性化主结果表，5 组方法 × 3 基座 = 15 行）**；显式记忆参照 **`Online-ICL`**、**`Pref-SDPO + Profile`** 与真值参照 **`Oracle-ICL`** 置于正文 **Table 3（2×2 显式 vs 参数化内化分析）**；`Teacher-Only JSD` 归入 **Table 2a 消融**；`Online-DPO` 归入 **附录（单基座 Qwen2-7B）+ 非平稳转向分析**；完整规划见 [full_paper_experiment_plan.md](./full_paper_experiment_plan.md)。
+> **范围与协议声明**：本计划针对论文正文 **Table 1（严格零提示在线个性化主结果表，5 组方法 × 3 基座 = 15 行）**；显式记忆参照 **`Online-ICL`**、**`Pref-SDPO + Profile`** 与真值参照 **`Oracle-ICL`** 置于正文 **Table 3（2×2 显式 vs 参数化内化分析）**；`Teacher-Only JSD` 归入 **Table 2 消融**；`Online-DPO` 归入 **附录（单基座 Qwen2-7B）+ 非平稳转向分析**；完整规划见 [full_paper_experiment_plan.md](./full_paper_experiment_plan.md)。
 
 ---
 
@@ -23,7 +23,7 @@ Table 1 采用双栏通栏表格（`\begin{table*}`），横向 **7 个结果指
   * `Teacher-SFT`† 明确标注为受控教师模仿对照（复用与 `Pref-SDPO` 相同的编译教师示范，专门回答“给定相同高质量个性化教师，直接 SFT 是否足够？”）。
 * **预先锁定的主指标**：
   * `PRELUDE`：**首要指标为留出归一化 Levenshtein `Edit Cost`（`Summ.` / `Email`，↓）**，辅助指标为独立裁判 `Pref. Acc`（↑）；
-  * `HelpSteer2`：**复合流首要双指标为 `2D ArmoRM IF`（`creative_concise` 与 `formal_concise` 宏平均，↑）与独立裁判联合满足率 `2D JSR`（`JSR≥4` 主报、`JSR_{4,3}` 附报，↑）**，单维 `Crea.` / `Conc.` 同步展示；`Quality` 纳入 Table 2a 与 Table 4，部署延迟与盈亏平衡纳入 Table 4。
+  * `HelpSteer2`：**复合流首要双指标为 `2D ArmoRM IF`（`creative_concise` 与 `formal_concise` 宏平均，↑）与独立裁判联合满足率 `2D JSR`（`JSR≥4` 主报、`JSR_{4,3}` 附报，↑）**，单维 `Crea.` / `Conc.` 同步展示；`Quality` 纳入 Table 2 与 Table 4，部署延迟与盈亏平衡纳入 Table 4。
 
 ---
 
@@ -59,7 +59,7 @@ Table 1 采用双栏通栏表格（`\begin{table*}`），横向 **7 个结果指
 | `Base` | 无训练 | 裸问题零样本生成 |
 | `Teacher-SFT`† | 复用 `Pref-SDPO` 教师示范 | 标准 CE SFT + Task KL + Anchor KL |
 | `GRASP-RTV` | 独立在线交互 | 开环总结记忆 + 本地冻结裁判 RTV 过滤 + 自身学生轨迹 Forward-KL + KL 锚定 |
-| `MIRROR` | 独立在线交互 | 适配在线任务的 `MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + 自身学生轨迹纯 JSD（`PRELUDE` 用真实用户编辑作参考解；`HS2` 用本地冻结基座按当轮批评修订生成参考解）+ 统一外层 Anchor KL |
+| `MIRROR` | 独立在线交互 | 适配在线任务的官方 `MIRROR` 主表设定（Appendix A.4 / Table 12）：**冻结初始基座教师 $\pi_{\theta_0}(\cdot \mid c_T)$** + 自身学生轨迹纯 JSD（`PRELUDE` 用真实用户编辑作参考解；`HS2` 用本地冻结基座经中性修订模板按当轮批评生成参考解）+ 统一外层 Anchor KL |
 | **`Pref-SDPO (E)`** | 独立在线交互 | `Evidence-Backed Dual-Store` + 闭环三维可教性编译 + `50/50` 混合支撑 Top-100 JSD + `Teacher-only` KL + Confidence + Anchor KL |
 
 ---

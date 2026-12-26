@@ -68,7 +68,7 @@ optimization_and_deployment:
 | 零训练下界 | `base` | **Table 1** | 无训练 | 冻结基座零样本生成（同时充当 R0 起点） |
 | 受控监督模仿 | `teacher_sft`† | **Table 1** | 复用 `E` 教师示范 | 给定相同编译教师，验证直接 CE SFT 是否足够（隔离软分布蒸馏增益） |
 | 记忆驱动 SOTA | `grasp_rtv` | **Table 1** | **独立在线交互** | 开环总结记忆 + 本地冻结裁判 RTV 过滤 + 自身学生轨迹 Forward-KL + Anchor KL |
-| 自蒸馏 SOTA | `mirror` | **Table 1** | **独立在线交互** | 适配在线任务的官方 `MIRROR` Eq. 3：启用 LoRA 的 `sg[π_θ]` 参考解自教师 + **自身策略在线学生轨迹**纯 JSD（`PRELUDE` 用真实编辑 `pos_text` 作参考解；`HS2` 用本地冻结基座经**中性无偏 `MIRROR_REVISION_USER_TEMPLATE`** 按批评修订生成参考解；如实标注为适配在线任务版）+ 统一外层 Anchor KL |
+| 自蒸馏 SOTA | `mirror` | **Table 1** | **独立在线交互** | 适配在线任务的官方 `MIRROR` 主表设定（Appendix A.4 / Table 12）：**冻结初始基座教师 $\pi_{\theta_0}(\cdot \mid c_T)$** + **自身策略在线学生轨迹**纯 JSD（`PRELUDE` 用真实编辑 `pos_text` 作参考解；`HS2` 用本地冻结基座经**中性无偏 `MIRROR_REVISION_USER_TEMPLATE`** 按批评修订生成参考解；如实标注为适配在线任务版）+ 统一外层 Anchor KL |
 | **本文方法** | **`pref_sdpo` (`E`)** | **Table 1** | **独立在线交互** | `Evidence-Backed Dual-Store` + 闭环三维可教性编译 + `50/50` 混合 JSD + `Teacher-only` KL + Anchor KL + `Confidence` + `merge_lora_fp32` |
 | 特权显式参照 | `online_icl` | **Table 3 (2×2)** | 复用 `E` 终态档案 | 0 训练推理带 $P_u^*$（$\pi_0(\cdot \mid x, P_u^*)$） |
 | 混合互补参照 | `pref_sdpo_plus_profile` | **Table 3 (2×2)** | 复用 `E` 权重 + 档案 | 0 新训练：在 `E` 合并权重推理时同时注入 $P_u^*$（$\pi_u(\cdot \mid x, P_u^*)$），检验参数与文本记忆互补性 |
@@ -98,7 +98,7 @@ optimization_and_deployment:
 - **必须保留的产物**（零重训直供下游 Stage A1 与 Stage A2）：
   1. **中间断点**（`R5, R10, R20, R25, R30, R40, R50`）：直供 E2 冷启动与 PRELUDE 阶段性留出集曲线；
   2. **终态 LoRA 权重**：直供 Table 3（`Pref-SDPO + Profile`）、E1（`GSM8K` / `TruthfulQA-RM`）、E4（4 类固定前缀 KL）、E8（4×4 用户交叉评测热力图）；
-  3. **Wave 1 `Pref-SDPO (E)` 完整交互与回放审计（`interactions.jsonl`, `compile_history.jsonl`, `replay_audit.jsonl`）**：直供 `Teacher-SFT`† 与 `Stage A1` Table 2b（0 额外模拟用户 API）；
+  3. **Wave 1 `Pref-SDPO (E)` 完整交互与回放审计（`interactions.jsonl`, `compile_history.jsonl`, `replay_audit.jsonl`）**：直供 `Teacher-SFT`† 与 `Stage A1` 参数内化消融 & `w/o Anchor KL`（0 额外模拟用户 API）；
   4. **独立统一效率基准日志（每基座 1 次 200 题对比 `Base / Merged / Unmerged / Online-ICL`，真实 `max_new_tokens=1` TTFT + 完整生成，避免逐单元重复测速）与独立在线方法真实 `PRELUDE` 编辑日志**。
 
 ---

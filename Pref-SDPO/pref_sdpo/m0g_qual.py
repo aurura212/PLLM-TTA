@@ -79,8 +79,9 @@ def submit(workload: str) -> str:
         ledger = ROOT / "m0g_jobs.json"
         records = read(ledger) if ledger.exists() else {}
         wl_jobs = list(records.get(workload, []))
-        if len(wl_jobs) >= 8:
-            raise ValueError(f"M0g allocation limit (8) reached for {workload}")
+        # Allow post-M0g requalification runs (e.g. M2a on updated source_digest) while preserving ledger history.
+        if len(wl_jobs) >= 12:
+            raise ValueError(f"M0g allocation limit (12) reached for {workload}")
         root = snapshot()
         data = inputs(workload)
         cmd = BASE + ["pref_sdpo.m0g_qual", "execute", "--workload", workload]
@@ -425,7 +426,7 @@ def execute(workload: str) -> None:
             anchor_warm_count=384,
             anchor_warm_batch_size=96,
             eval_mode="full",
-            eval_batch_size=64,
+            eval_batch_size=128,
             rm_batch_size=64,
             preload_embedder=True,
             flush_eval_on_tag_end=False,
@@ -443,7 +444,7 @@ def execute(workload: str) -> None:
             anchor_warm_count=384,
             anchor_warm_batch_size=96,
             eval_mode="gen_only",
-            eval_batch_size=32,
+            eval_batch_size=48,
             preload_embedder=True,
             flush_eval_on_tag_end=True,
             resume=True,
